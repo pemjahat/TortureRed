@@ -81,6 +81,12 @@ private:
     bool m_CullStatsOverlay        = false;  // Meshlet culling stats on-screen table
     float m_BakedGISpacing      = 1.0f;  // BakedGI probe grid spacing (m) — used at the next rebuild
     bool  m_PendingGIProbeBake  = false; // BakedGI bake request (auto-set after scene load / Rebuild button)
+    // Multithreaded-rendering RESEARCH switch: record the sky/fold/DDGI chunk
+    // on a worker command list in parallel with the main thread's frame
+    // recording (Application::Render, the "ChunkB" block). Off by default —
+    // the single-threaded path is the shipped behaviour.
+    bool  m_MultithreadedRecording = false;
+    bool  m_MTWorkerSubmitted      = false; // a worker chunk is in flight this frame
     int   m_BakedGIDebugView    = 0;     // Probe debug overlay: 0 off, 1 placement, 2 lit irradiance,
                                          // 3 RETIRED (was sky visibility; gone with SkyVisSH, 2026-11-06),
                                          // 4 unused, 5 lit sky source, 6 lit sun source,

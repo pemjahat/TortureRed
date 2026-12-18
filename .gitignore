@@ -107,10 +107,7 @@ Thumbs.db
 *.exe
 *.out
 *.app
-# WorkBuddy generated agent-memory views. Regenerate, do not edit.
-#   python C:/Users/rtjandra/.workbuddy/agents/_sync_agent_views.py
-.workbuddy/memory/EVALUATED-*.md
-.workbuddy/memory/WATCHLIST-*.md
-.workbuddy/memory/PERFGUARD-MEMORY.md
-.workbuddy/memory/RENDERCORE-MEMORY.md
-.workbuddy/memory/VISUALCONTEXT-MEMORY.md
+# WorkBuddy local agent state. Local to this machine, never versioned.
+# Holds PROJECT.md, memory/, and the generated agent-memory views.
+# The authored deliverables live in docs/ and ARE versioned.
+.workbuddy/

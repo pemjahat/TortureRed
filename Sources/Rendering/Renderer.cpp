@@ -464,6 +464,16 @@ bool Renderer::Initialize(HWND hwnd)
     CHECK_HR(m_Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_CommandAllocator.Get(), nullptr, IID_PPV_ARGS(&m_CommandList)), "CreateCommandList failed");
     CHECK_HR(m_CommandList->Close(), "CommandList Close failed");
 
+    // One DIRECT list per worker slot (Sky, DDGI), each with a 2-deep allocator.
+    for (uint32_t slot = 0; slot < kWorkerSlotCount; ++slot)
+    {
+        WorkerCommandContext& worker = m_Workers[slot];
+        for (uint32_t i = 0; i < 2u; ++i)
+            CHECK_HR(m_Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&worker.allocators[i])), "CreateCommandAllocator (worker) failed");
+        CHECK_HR(m_Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, worker.allocators[0].Get(), nullptr, IID_PPV_ARGS(&worker.cmdList)), "CreateCommandList (worker) failed");
+        CHECK_HR(worker.cmdList->Close(), "Worker CommandList Close failed");
+    }
+
     // Create fence
     CHECK_HR(m_Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_Fence)), "CreateFence failed");
     m_FenceValue = 1;
@@ -548,6 +558,8 @@ void Renderer::BeginFrame()
     // Record commands
     CHECK_HR(m_CommandAllocator->Reset(), "CommandAllocator Reset failed");
     CHECK_HR(m_CommandList->Reset(m_CommandAllocator.Get(), nullptr), "CommandList Reset failed");
+    for (WorkerCommandContext& worker : m_Workers)
+        worker.used = false;
 
     // Bind the command list to the microprofile GPU context so MICROPROFILE_SCOPEGPUI works
     MICROPROFILE_GPU_SET_CONTEXT(m_CommandList.Get(), MicroProfileGetGlobalGpuThreadLog());
@@ -584,15 +596,131 @@ void Renderer::EndFrame()
 
     CHECK_HR(m_CommandList->Close(), "CommandList Close failed");
 
-    // Execute the command list
-    ID3D12CommandList* ppCommandLists[] = { m_CommandList.Get() };
-    m_CommandQueue->ExecuteCommandLists(_countof(ppCommandLists), ppCommandLists);
+    // Sky, then DDGI, then the main list. Submission order is the GPU order:
+    // DDGI samples the cubemap the Sky list uploads, and lighting reads both.
+    // Each producing pass already ends on its own transition or UAV barrier.
+    ID3D12CommandList* lists[kWorkerSlotCount + 1] = {};
+    UINT listCount = 0;
+    for (const WorkerCommandContext& worker : m_Workers)
+    {
+        if (worker.used && worker.cmdList)
+            lists[listCount++] = worker.cmdList.Get();
+    }
+    lists[listCount++] = m_CommandList.Get();
+    m_CommandQueue->ExecuteCommandLists(listCount, lists);
 
     // Present the frame
     CHECK_HR(m_SwapChain->Present(1, 0), "Present failed");
 
     // Wait for the GPU to finish
     WaitForPreviousFrame();
+}
+
+// =============================================================================
+// Multithreaded recording (research) — the worker chunk's list lifecycle.
+// =============================================================================
+
+WorkerCommandContext& Renderer::WorkerAt(uint32_t slot)
+{
+    assert(slot < kWorkerSlotCount);
+    return m_Workers[slot];
+}
+
+const WorkerCommandContext& Renderer::WorkerAt(uint32_t slot) const
+{
+    assert(slot < kWorkerSlotCount);
+    return m_Workers[slot];
+}
+
+void Renderer::EnsureWorkerGpuLogs()
+{
+    // Main thread, before the tasks are submitted. One log per list, because
+    // the two workers record at the same time. One queue for both: the main
+    // thread copies them in submission order after the join.
+    for (WorkerCommandContext& worker : m_Workers)
+    {
+        if (!worker.gpuLog)
+            worker.gpuLog = MicroProfileThreadLogGpuAlloc();
+    }
+    if (m_WorkerGpuQueue < 0)
+        m_WorkerGpuQueue = MicroProfileInitGpuQueue("GPU-Worker");
+}
+
+void Renderer::ReleaseWorkerGpuLogs()
+{
+    // Before MicroProfileShutdown, which asserts every GPU log was freed.
+    for (WorkerCommandContext& worker : m_Workers)
+    {
+        if (!worker.gpuLog)
+            continue;
+        MicroProfileThreadLogGpuFree(worker.gpuLog);
+        worker.gpuLog = nullptr;
+        worker.gpuWorkPending = false;
+    }
+    if (m_WorkerGpuQueue >= 0)
+    {
+        MicroProfileFreeGpuQueue(m_WorkerGpuQueue);
+        m_WorkerGpuQueue = -1;
+    }
+}
+
+void Renderer::MarkWorkerSlotUsed(uint32_t slot)
+{
+    WorkerAt(slot).used = true;
+}
+
+MicroProfileThreadLogGpu* Renderer::GetWorkerGpuLog(uint32_t slot) const
+{
+    return WorkerAt(slot).gpuLog;
+}
+
+void Renderer::SubmitWorkerGpuTimestamps()
+{
+    // Main thread, after WaitIdle. MicroProfileFlip later zeroes every GPU
+    // log's put cursor, so the copy has to happen first.
+    if (m_WorkerGpuQueue < 0)
+        return;
+    for (WorkerCommandContext& worker : m_Workers)
+    {
+        if (!worker.gpuWorkPending)
+            continue;
+        worker.gpuWorkPending = false;
+        MICROPROFILE_GPU_SUBMIT(m_WorkerGpuQueue, worker.gpuWork);
+    }
+}
+
+ID3D12GraphicsCommandList* Renderer::BeginWorkerRecording(uint32_t slot)
+{
+    MICROPROFILE_SCOPEI("MTRecord", "WorkerListReset", MP_ORANGE4);
+
+    WorkerCommandContext& worker = WorkerAt(slot);
+    // The frame loop waits for the GPU every frame (EndFrame), so the
+    // recycled allocator is always idle.
+    ID3D12CommandAllocator* alloc = worker.allocators[worker.frame % 2u].Get();
+    CHECK_HR(alloc->Reset(), "Worker CommandAllocator Reset failed");
+    CHECK_HR(worker.cmdList->Reset(alloc, nullptr), "Worker CommandList Reset failed");
+    ++worker.frame;
+
+    // This list's own log. Do not touch the global GPU log: the main thread
+    // is recording into the main command list through it.
+    assert(worker.gpuLog);
+    MICROPROFILE_GPU_BEGIN(worker.cmdList.Get(), worker.gpuLog);
+
+    ID3D12DescriptorHeap* heaps[] = { GraphicsHelper::GetSRVHeap() };
+    worker.cmdList->SetDescriptorHeaps(_countof(heaps), heaps);
+
+    return worker.cmdList.Get();
+}
+
+void Renderer::EndWorkerRecording(uint32_t slot)
+{
+    MICROPROFILE_SCOPEI("MTRecord", "WorkerListClose", MP_OLIVEDRAB);
+    WorkerCommandContext& worker = WorkerAt(slot);
+    // GPU_END's leave timestamps are EndQuery calls, so the log has to be
+    // ended while the list is still recording.
+    worker.gpuWork = MICROPROFILE_GPU_END(worker.gpuLog);
+    worker.gpuWorkPending = true;
+    CHECK_HR(worker.cmdList->Close(), "Worker CommandList Close failed");
 }
 
 void Renderer::Present()
@@ -1031,6 +1159,12 @@ bool Renderer::PhotonBakeGI(Model* model, uint32_t sunState, uint32_t raysPerAxi
 void Renderer::DispatchBakedGIUpdate(const FrameConstants& frame, const LightConstants& sun,
                                     float giHour)
 {
+    DispatchBakedGIUpdateOn(m_CommandList.Get(), frame, sun, giHour);
+}
+
+void Renderer::DispatchBakedGIUpdateOn(ID3D12GraphicsCommandList* list, const FrameConstants& frame,
+                                       const LightConstants& sun, float giHour)
+{
     if (!m_BakedGI.IsValid() || frame.bakedGIValid == 0)
         return;
 
@@ -1039,8 +1173,8 @@ void Renderer::DispatchBakedGIUpdate(const FrameConstants& frame, const LightCon
     // still comes from the sky model, which the same light drives.
     (void)sun;
 
-    m_BakedGI.RecordUpdate(m_CommandList.Get(), m_RootSignature.Get(), m_FrameCB.gpuAddress,
-                            m_Sky.GetSunIrradiance(), giHour);
+    m_BakedGI.RecordUpdate(list, m_RootSignature.Get(), m_FrameCB.gpuAddress,
+                           m_Sky.GetSunIrradiance(), giHour);
 }
 
 // On-demand ray-debug re-trace. Debug only: it resets the command list and
@@ -1313,6 +1447,12 @@ bool Renderer::SetupDDGI(Model* model, float spacing)
 
 void Renderer::RecordDDGIFrame(Model* model, const FrameConstants& frame, const LightConstants& sun)
 {
+    RecordDDGIFrameOn(m_CommandList.Get(), model, frame, sun);
+}
+
+void Renderer::RecordDDGIFrameOn(ID3D12GraphicsCommandList* list, class Model* model,
+                                 const FrameConstants& frame, const LightConstants& sun)
+{
     if (!m_DDGI.IsValid() || frame.ddgiValid == 0 || !model)
         return;
 
@@ -1320,7 +1460,7 @@ void Renderer::RecordDDGIFrame(Model* model, const FrameConstants& frame, const 
     // evaluates the sun at each hit with a TO-SUN direction.
     const DirectX::XMFLOAT3 sunToDir = { -sun.direction.x, -sun.direction.y, -sun.direction.z };
 
-    m_DDGI.RecordFrame(m_CommandList.Get(), m_RootSignature.Get(), m_FrameCB.gpuAddress,
+    m_DDGI.RecordFrame(list, m_RootSignature.Get(), m_FrameCB.gpuAddress,
                         m_AccelStructure.GetTLASGPUAddress(),
                         model->GetMaterialBufferAddress(),
                         model->GetDrawNodeBufferAddress(),
@@ -1587,12 +1727,32 @@ void Renderer::CreateSkyPipelines()
     m_Sky.CreatePipelines(m_Device.Get(), m_RootSignature.Get());
 }
 
+namespace
+{
+constexpr float kDefaultTurbidity    = 3.0f;
+constexpr float kDefaultGroundAlbedo = 0.3f;
+}
+
+bool Renderer::SkyNeedsRebake(const LightConstants& sunLight) const
+{
+    return m_Sky.NeedsRebake(sunLight, kDefaultTurbidity, kDefaultGroundAlbedo);
+}
+
+void Renderer::ComputeSunIrradiance(const LightConstants& sunLight)
+{
+    m_Sky.ComputeSunIrradiance(sunLight, kDefaultTurbidity, kDefaultGroundAlbedo);
+}
+
 void Renderer::ExecuteSky(const FrameConstants& frame, const LightConstants& sunLight)
 {
-    constexpr float kDefaultTurbidity    = 3.0f;
-    constexpr float kDefaultGroundAlbedo = 0.3f;
+    ExecuteSkyOn(m_CommandList.Get(), frame, sunLight);
+}
 
-    m_Sky.Execute(m_CommandList.Get(), m_RootSignature.Get(),
+void Renderer::ExecuteSkyOn(ID3D12GraphicsCommandList* list, const FrameConstants& frame,
+                            const LightConstants& sunLight)
+{
+    (void)frame;
+    m_Sky.Execute(list, m_RootSignature.Get(),
                   m_FrameCB.gpuAddress, sunLight,
                   kDefaultTurbidity, kDefaultGroundAlbedo);
 }

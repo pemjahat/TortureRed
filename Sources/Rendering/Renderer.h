@@ -29,6 +29,26 @@ struct GLTFPrimitive;
 const int WINDOW_WIDTH = 1920;
 const int WINDOW_HEIGHT = 1080;
 
+// MicroProfile's per-thread GPU timestamp log. Forward-declared so this header
+// does not include microprofile.h. Each worker command list owns one; the
+// global log stays bound to the main command list.
+struct MicroProfileThreadLogGpu;
+
+// One recording context for a worker command list. The allocator pair matches
+// the main list: EndFrame waits for the GPU every frame, and the second
+// allocator is there for the day that wait goes away. `used` is written only
+// on the main thread.
+struct WorkerCommandContext
+{
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocators[2];
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmdList;
+    uint32_t frame = 0;
+    MicroProfileThreadLogGpu* gpuLog = nullptr;
+    uint64_t gpuWork = 0;
+    bool gpuWorkPending = false;
+    bool used = false;
+};
+
 class Renderer
 {
 public:
@@ -41,6 +61,29 @@ public:
 
     // Rendering functions
     void BeginFrame();
+
+    // ---- Multithreaded recording (research; see Application::Render) ----
+    // Two worker lists record in parallel: Sky (plus the BakedGI fold, which
+    // has to follow the SH9 projection on the same list) and DDGI. EndFrame
+    // submits them in that order, then the main list.
+    //
+    // Each list has a private MicroProfile GPU log. Timestamps go to one
+    // worker queue, not the main GPU queue: FrameGpu is still open there, and
+    // nesting a worker scope under it trips nTicks >= nChildTicks.
+    // EnsureWorkerGpuLogs and MarkWorkerSlotUsed run on the main thread
+    // before the tasks are submitted.
+    static constexpr uint32_t kWorkerSky = 0;
+    static constexpr uint32_t kWorkerDDGI = 1;
+    static constexpr uint32_t kWorkerSlotCount = 2;
+
+    void EnsureWorkerGpuLogs();
+    void ReleaseWorkerGpuLogs();
+    MicroProfileThreadLogGpu* GetWorkerGpuLog(uint32_t slot) const;
+    ID3D12GraphicsCommandList* BeginWorkerRecording(uint32_t slot);
+    void EndWorkerRecording(uint32_t slot);
+    void MarkWorkerSlotUsed(uint32_t slot);
+    void SubmitWorkerGpuTimestamps();
+
     void EndFrame();
     void Present();
 
@@ -77,6 +120,11 @@ public:
     // The sun column is the two-record hour blend. There is no other mode.
     void DispatchBakedGIUpdate(const FrameConstants& frame, const LightConstants& sun,
                                float giHour);
+    // The same recording on the WORKER command list (the multithreaded
+    // recording research): list == nullptr records on the main list, which
+    // keeps the single-threaded path byte-identical.
+    void DispatchBakedGIUpdateOn(ID3D12GraphicsCommandList* list, const FrameConstants& frame,
+                                 const LightConstants& sun, float giHour);
     void DrawBakedGIProbeDebug(const FrameConstants& frame, uint32_t outputWidth, uint32_t outputHeight);
     BakedGI& GetBakedGI() { return m_BakedGI; }
 
@@ -86,6 +134,9 @@ public:
     void CreateDDGIPipelines();
     bool SetupDDGI(class Model* model, float spacing);
     void RecordDDGIFrame(class Model* model, const FrameConstants& frame, const LightConstants& sun);
+    // The worker-list spelling of the above (multithreaded recording research).
+    void RecordDDGIFrameOn(ID3D12GraphicsCommandList* list, class Model* model,
+                           const FrameConstants& frame, const LightConstants& sun);
     void DrawDDGIDebug(const FrameConstants& frame, uint32_t outputWidth, uint32_t outputHeight);
     DDGI& GetDDGI() { return m_DDGI; }
     void CopyTextureToBackBuffer(const GPUTexture& texture);
@@ -105,6 +156,15 @@ public:
     void CreateSkyResources();
     void CreateSkyPipelines();
     void ExecuteSky(const FrameConstants& frame, const LightConstants& sunLight);
+    // The worker-list spelling (multithreaded recording research).
+    void ExecuteSkyOn(ID3D12GraphicsCommandList* list, const FrameConstants& frame,
+                      const LightConstants& sunLight);
+    // CPU-only. NeedsRebake does not clear the bake flag. ComputeSunIrradiance
+    // writes m_SunIrradiance for BakedGI, DDGI, and the directional light
+    // before any command list is opened, so those passes do not wait on the
+    // sky bake thread.
+    bool SkyNeedsRebake(const LightConstants& sunLight) const;
+    void ComputeSunIrradiance(const LightConstants& sunLight);
     uint32_t GetSkyCubemapSRVIndex()  const { return m_Sky.GetSkyCubemapSRVIndex(); }
     uint32_t GetSkySH9BufferSRVIndex() const { return m_Sky.GetSkySH9BufferSRVIndex(); }
     DirectX::XMFLOAT3 GetSunIrradiance() const { return m_Sky.GetSunIrradiance(); }
@@ -275,8 +335,12 @@ private:
     D3D12_RESOURCE_STATES m_BackBufferStates[2] = { D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT };
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> m_CommandAllocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> m_CommandList;
+    // Sky, then DDGI. Submission order is the array order.
+    WorkerCommandContext m_Workers[kWorkerSlotCount];
+    int m_WorkerGpuQueue = -1;
+    WorkerCommandContext& WorkerAt(uint32_t slot);
+    const WorkerCommandContext& WorkerAt(uint32_t slot) const;
     Microsoft::WRL::ComPtr<ID3D12Fence> m_Fence;
-
     // Pipeline States
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_DebugPSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_ProbeSphereDebugPSO;

@@ -581,7 +581,25 @@ void Sky::DispatchSH9Projection(ID3D12GraphicsCommandList* cmdList,
 }
 
 // ---------------------------------------------------------------------------
-// Execute — called once per frame before G-Buffer pass
+// NeedsRebake — read-only. The flag stays set until Execute records both the
+// cubemap upload and the SH9 projection.
+// ---------------------------------------------------------------------------
+
+bool Sky::NeedsRebake(const LightConstants& sunLight, float turbidity, float groundAlbedo) const
+{
+    if (!m_ResourcesCreated)
+        return false;
+
+    const double elevation = SunElevationFromDirection(sunLight);
+    return m_Dirty
+        || std::abs(m_LastTurbidity    - turbidity)    > 0.01
+        || std::abs(m_LastGroundAlbedo - groundAlbedo) > 0.01
+        || std::abs(m_LastSunElevation - elevation)    > 1e-5;
+}
+
+// ---------------------------------------------------------------------------
+// Execute — records the cubemap upload and the SH9 projection. Sun irradiance
+// is computed earlier, on the CPU, before any command list is opened.
 // ---------------------------------------------------------------------------
 
 void Sky::Execute(ID3D12GraphicsCommandList* cmdList, ID3D12RootSignature* rootSignature,
@@ -589,39 +607,31 @@ void Sky::Execute(ID3D12GraphicsCommandList* cmdList, ID3D12RootSignature* rootS
                   const LightConstants& sunLight,
                   float turbidity, float groundAlbedo)
 {
-    if (!m_ResourcesCreated) return;
+    if (!NeedsRebake(sunLight, turbidity, groundAlbedo))
+        return;
 
-    double elevation = SunElevationFromDirection(sunLight);
+    if (!m_ProjectSH9PSO)
+    {
+        // Leave the dirty flag set. Clearing it here would skip the cubemap
+        // the frame the projection PSO shows up.
+        std::cerr << "[Sky] SH9 projection PSO is missing — cubemap bake skipped" << std::endl;
+        return;
+    }
 
-    // Check dirty flag.
-    bool needsRebake = m_Dirty
-        || std::abs(m_LastTurbidity    - turbidity)    > 0.01
-        || std::abs(m_LastGroundAlbedo - groundAlbedo) > 0.01
-        || std::abs(m_LastSunElevation - elevation)    > 1e-5;
-
-    // todo: testing
-    if (!needsRebake) return;
-
-    // --- Re-bake ---
     if (!BakeCubemap(cmdList, sunLight, turbidity, groundAlbedo))
     {
         std::cerr << "[Sky] Bake failed, keeping previous cubemap" << std::endl;
         return;
     }
 
-    m_LastTurbidity    = turbidity;
-    m_LastGroundAlbedo = groundAlbedo;
-    m_LastSunElevation = (float)elevation;
-    m_Dirty            = false;
-
-    // --- Compute sun irradiance from spectral solar radiance ---
-    ComputeSunIrradiance(sunLight, turbidity, groundAlbedo);
-
-    // --- SH9 Projection ---
     TransitionCubemapToSRV(cmdList);
     TransitionSH9ToUAV(cmdList);
-
     DispatchSH9Projection(cmdList, rootSignature, frameCBAddress);
-
     TransitionSH9ToSRV(cmdList);
+
+    // Both the upload and the projection are on the command list now.
+    m_LastTurbidity    = turbidity;
+    m_LastGroundAlbedo = groundAlbedo;
+    m_LastSunElevation = static_cast<float>(SunElevationFromDirection(sunLight));
+    m_Dirty            = false;
 }

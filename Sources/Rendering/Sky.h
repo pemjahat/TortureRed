@@ -30,9 +30,15 @@ public:
     void CreateResources(ID3D12Device* device, uint32_t internalWidth, uint32_t internalHeight);
     void CreatePipelines(ID3D12Device* device, ID3D12RootSignature* rootSignature);
 
-    // Called once per frame, before the G-Buffer pass. Checks the dirty flag
-    // (sun direction / turbidity / albedo changed) and re-bakes + re-projects
-    // if needed. Sky is always enabled; no toggle required.
+    // True when the cubemap bake and the SH9 projection still need to be
+    // recorded. Does not clear the dirty flag or the last-baked inputs.
+    // Execute clears those only after BakeCubemap has uploaded and
+    // DispatchSH9Projection has been recorded.
+    bool NeedsRebake(const LightConstants& sunLight, float turbidity, float groundAlbedo) const;
+
+    // Records the cubemap upload and the SH9 projection when NeedsRebake is
+    // set. Does not compute sun irradiance; that is CPU-only and runs before
+    // any command list is opened.
     void Execute(ID3D12GraphicsCommandList* cmdList, ID3D12RootSignature* rootSignature,
                  D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
                  const LightConstants& sunLight,
@@ -46,10 +52,8 @@ public:
     // Prompt a re-bake on the next Execute() call (e.g. after sun direction changes).
     void MarkDirty() { m_Dirty = true; }
 
-    // Compute sun irradiance (RGB) from the Hosek-Wilkie solar radiance function.
-    // Uses the spectral model (11 wavelengths, 320-720nm) with CIE 1931 2° observer
-    // conversion to sRGB, integrated over the physical solar disc solid angle.
-    // Called once per sun-direction / turbidity / albedo change.
+    // CPU-only Hosek-Wilkie solar irradiance. No command list and no cubemap.
+    // Safe to call before BeginFrame.
     void ComputeSunIrradiance(const LightConstants& sunLight, float turbidity, float groundAlbedo);
     DirectX::XMFLOAT3 GetSunIrradiance() const { return m_SunIrradiance; }
 

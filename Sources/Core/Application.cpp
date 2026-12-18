@@ -4,6 +4,8 @@
 #include <SDL_syswm.h>
 #include <DirectXCollision.h>
 #include <cstdio>
+#include <chrono>
+#include "Core/TaskScheduler.h"
 #include "Rendering/BakedGI.h"
 
 const char* WINDOW_TITLE = "TortureRed";
@@ -95,6 +97,10 @@ void Application::Initialize()
 
     m_Renderer.CreateLightsBuffer();
     m_Renderer.CreateLightLUTBuffer();
+
+    // The multithreaded-rendering research scheduler: persistent workers for
+    // the parallel command-list chunk (and ParallelFor for later phases).
+    TaskScheduler::Get().Initialize();
 
     // Set camera projection parameters (reverse-Z: nearZ controls NDC depth=1.0 plane)
     float aspectRatio = static_cast<float>(WINDOW_WIDTH) / WINDOW_HEIGHT;
@@ -329,6 +335,13 @@ void Application::InitializeImGui()
 
 void Application::Shutdown()
 {
+    // Stop the research scheduler BEFORE the renderer: workers must never
+    // hold a command list while the device tears down.
+    TaskScheduler::Get().Shutdown();
+
+    // MicroProfileShutdown asserts every GPU log was freed.
+    m_Renderer.ReleaseWorkerGpuLogs();
+
     // Shutdown ImGui
     ImGui_ImplDX12_Shutdown();
     ImGui_ImplSDL2_Shutdown();
@@ -896,6 +909,26 @@ void Application::Render()
         }
     }
 
+    // Sun irradiance is CPU-only and does not touch the cubemap dirty flag.
+    // It runs before BeginFrame so Sky, BakedGI, and DDGI can record on
+    // separate command lists without one of them waiting on this result.
+    // NeedsRebake stays set until the cubemap upload and the SH9 projection
+    // are both recorded.
+    if (!m_Scene.GetLights().empty())
+    {
+        LightConstants& sun = m_Scene.GetLights()[0];
+        if (m_Renderer.SkyNeedsRebake(sun))
+            m_Renderer.ComputeSunIrradiance(sun);
+
+        if (sun.direction.w < 0.5f)
+        {
+            const DirectX::XMFLOAT3 solarIrradiance = m_Renderer.GetSunIrradiance();
+            sun.color     = { solarIrradiance.x, solarIrradiance.y, solarIrradiance.z, 1.0f };
+            sun.intensity = 1.0f;
+            m_Renderer.UpdateLightsBuffer(m_Scene.GetLights());
+        }
+    }
+
     // Baked GI probe bake — runs on a synced command list of
     // its own before the frame starts recording. Triggered by the scene-load
     // auto-bake or the "Rebuild GI Probes" button.
@@ -992,6 +1025,13 @@ void Application::Render()
     }
 
     // Begin frame rendering
+    // ---- Phase 0 (multithreaded-rendering research): the frame-recording
+    // measurement. t0..t1 is the whole recording block (allocator reset through
+    // the last overlay record); t0..t2 adds execute + present + the GPU wait.
+    // Printed every 60 frames — the number decides whether parallel recording
+    // is a real optimization at the current scene scale or pure education.
+    const auto mtT0 = std::chrono::high_resolution_clock::now();
+
     m_Renderer.BeginFrame();
 
     MICROPROFILE_SCOPEI("Render", "FrameCpu", MP_RED);
@@ -1030,23 +1070,95 @@ void Application::Render()
 
     // Sky system : bake the Hosek-Wilkie cubemap + project SH9.
     // Must run before any path tracer / GI / lighting pass that reads the sky.
+    //
+    // MULTITHREADED-RECORDING RESEARCH: Sky and DDGI record on two worker
+    // lists at the same time, while the main thread records culling, the
+    // G-buffer, and lighting. The BakedGI fold rides the Sky list: it reads
+    // the SH9 projection that list just recorded. EndFrame submits Sky, then
+    // DDGI, then the main list. Sun irradiance was computed above, before any
+    // list was opened, so the two workers only read it.
+    //
+    // The fold writeback stays on the main thread after the join.
+    const bool mtRecording = m_MultithreadedRecording && !usePathTracingFrame
+                             && TaskScheduler::Get().IsInitialized();
+
+    // Fold triggers (main thread, UI-owned state — see the comment above).
+    if (m_GIHour != m_ProbeFoldHour)
+        m_ProbeFoldWanted = true; // trigger 1: the hour moved
+    const bool mtFoldRuns = m_ProbeFoldWanted && m_FrameConstants.bakedGIMode != 0
+                            && m_FrameConstants.bakedGIValid != 0
+                            && !m_Scene.GetLights().empty();
+    m_MTWorkerSubmitted = false;
+
+    if (mtRecording)
+    {
+        // The chunk's inputs, BY VALUE: the worker must not read Application
+        // state that RenderImGui (main thread, later this frame) can touch.
+        const bool          haveLights = !m_Scene.GetLights().empty();
+        const LightConstants sunCopy   = haveLights ? m_Scene.GetLights()[0] : LightConstants{};
+        const FrameConstants frameCopy = m_FrameConstants;
+        const float          hour      = m_GIHour;
+        Model* const         model     = &m_Model;
+
+        // Logs are allocated here, on the main thread, so each worker reads a
+        // published pointer. `used` is the same: EndFrame reads it, and the
+        // workers must not write it.
+        m_Renderer.EnsureWorkerGpuLogs();
+
+        const bool skySlot = (haveLights && m_Renderer.SkyNeedsRebake(sunCopy)) || mtFoldRuns;
+        const bool ddgiSlot = frameCopy.ddgiMode != 0 && frameCopy.ddgiValid != 0 && haveLights;
+
+        if (skySlot)
+        {
+            m_Renderer.MarkWorkerSlotUsed(Renderer::kWorkerSky);
+            MICROPROFILE_SCOPEI("MTRecord", "Sky_Submit", MP_CYAN);
+            TaskScheduler::Get().Submit([this, haveLights, sunCopy, frameCopy, hour, mtFoldRuns]()
+            {
+                MICROPROFILE_SCOPEI("MTRecord", "Sky_Record", MP_CYAN);
+                constexpr uint32_t slot = Renderer::kWorkerSky;
+                ID3D12GraphicsCommandList* list = m_Renderer.BeginWorkerRecording(slot);
+                {
+                    MICROPROFILE_SCOPEGPUI_L(m_Renderer.GetWorkerGpuLog(slot), "Worker_Sky", MP_CYAN);
+                    GPU_MARKER(list, L"MT Sky + BakedGI Fold");
+                    if (haveLights)
+                        m_Renderer.ExecuteSkyOn(list, frameCopy, sunCopy);
+                    if (mtFoldRuns)
+                        m_Renderer.DispatchBakedGIUpdateOn(list, frameCopy, sunCopy, hour);
+                }
+                m_Renderer.EndWorkerRecording(slot);
+            });
+        }
+
+        if (ddgiSlot)
+        {
+            m_Renderer.MarkWorkerSlotUsed(Renderer::kWorkerDDGI);
+            MICROPROFILE_SCOPEI("MTRecord", "DDGI_Submit", MP_CYAN);
+            TaskScheduler::Get().Submit([this, sunCopy, frameCopy, model]()
+            {
+                MICROPROFILE_SCOPEI("MTRecord", "DDGI_Record", MP_CYAN);
+                constexpr uint32_t slot = Renderer::kWorkerDDGI;
+                ID3D12GraphicsCommandList* list = m_Renderer.BeginWorkerRecording(slot);
+                {
+                    MICROPROFILE_SCOPEGPUI_L(m_Renderer.GetWorkerGpuLog(slot), "Worker_DDGI", MP_ORANGE);
+                    GPU_MARKER(list, L"MT DDGI");
+                    m_Renderer.RecordDDGIFrameOn(list, model, frameCopy, sunCopy);
+                }
+                m_Renderer.EndWorkerRecording(slot);
+            });
+        }
+
+        m_MTWorkerSubmitted = skySlot || ddgiSlot;
+    }
+    else
+    {
+    // ---- The single-threaded path, unchanged: the same block records on the
+    // main list, in the original order. ----
     {
         MICROPROFILE_SCOPEI("Render", "Sky", MP_CYAN);
         MICROPROFILE_SCOPEGPUI("Sky", MP_CYAN);
         GPU_MARKER(cmdList, L"Sky Bake + SH9 Project");
         if (!m_Scene.GetLights().empty())
             m_Renderer.ExecuteSky(m_FrameConstants, m_Scene.GetLights()[0]);
-
-        // Replace directional-light colour/intensity with the Hosek-Wilkie
-        // sun irradiance computed by Sky::ComputeSunIrradiance().
-        if (!m_Scene.GetLights().empty() && m_Scene.GetLights()[0].direction.w < 0.5f)
-        {
-            LightConstants& sun = m_Scene.GetLights()[0];
-            DirectX::XMFLOAT3 solarIrradiance = m_Renderer.GetSunIrradiance();
-            sun.color     = { solarIrradiance.x, solarIrradiance.y, solarIrradiance.z, 1.0f };
-            sun.intensity = 1.0f;
-            m_Renderer.UpdateLightsBuffer(m_Scene.GetLights());
-        }
 
         // Baked GI — fold the live sun/sky state into the lit probe grid
         // (probe mode only; ReSTIR GI is the exclusive alternative and its
@@ -1071,9 +1183,11 @@ void Application::Render()
         // A fold frame reads 18 records for each probe (16 sky + 2 sun), which is
         // 2880 B, and writes 432 B.
         //
-        // Serviced here, after ExecuteSky and after the sun-irradiance
-        // replacement above, so sunE and the cubemap are both current. Running it
-        // inside BakeGIProbes instead would read the previous frame's sky.
+        // Serviced here, after ExecuteSky. Sun irradiance was computed before
+        // BeginFrame, so sunE is already current. The cubemap this fold reads
+        // is the one ExecuteSky just recorded, which the GPU sees because this
+        // is the same command list. Running the fold inside BakeGIProbes
+        // instead would read the previous frame's sky.
         if (m_GIHour != m_ProbeFoldHour)
             m_ProbeFoldWanted = true; // trigger 1: the hour moved
 
@@ -1087,9 +1201,9 @@ void Application::Render()
         }
 
         // DDGI — trace the probe rays and resolve the two atlases. It runs after
-        // the sky bake (a miss samples the cubemap) and the sun-colour replacement
-        // above, so the probe rays see the live sun. The deferred pass consumes
-        // the atlas later in the frame.
+        // the sky bake (a miss samples the cubemap). Sun irradiance was computed
+        // before BeginFrame, so the probe rays see the live sun. The deferred
+        // pass consumes the atlas later in the frame.
         if (m_FrameConstants.ddgiMode != 0 && m_FrameConstants.ddgiValid != 0
             && !m_Scene.GetLights().empty())
         {
@@ -1097,6 +1211,7 @@ void Application::Render()
             m_Renderer.RecordDDGIFrame(&m_Model, m_FrameConstants, m_Scene.GetLights()[0]);
         }
     }
+    } // else: the single-threaded recording path (the block above is verbatim)
 
     // Compute frustum for culling
     DirectX::XMMATRIX proj = m_Camera.GetProjMatrix();
@@ -1562,6 +1677,31 @@ void Application::Render()
         cmdList->RSSetScissorRects(1, &outputScissor);
     }
 
+    // ---- Join the worker chunk ----
+    // All the heavy main-thread recording (culling, GBuffer, lighting, TAA,
+    // composite) is done by here; the overlays and ImGui that follow are
+    // trivial. Joining BEFORE RenderImGui also keeps the fold writeback and
+    // the sun replacement on the main thread ahead of any UI reads — no
+    // UI-thread races at all.
+    if (m_MTWorkerSubmitted)
+    {
+        {
+            MICROPROFILE_SCOPEI("MTRecord", "ChunkB_Join", MP_CYAN);
+            TaskScheduler::Get().WaitIdle();
+        }
+        // Copy the worker's GPU timestamps onto their own MicroProfile queue
+        // before EndFrame, and before MicroProfileFlip zeroes that log's cursor.
+        m_Renderer.SubmitWorkerGpuTimestamps();
+
+        // The fold's state writeback (the ST path does this inline). mtFoldRuns
+        // was computed from the same immutable inputs the worker saw.
+        if (mtFoldRuns)
+        {
+            m_ProbeFoldWanted = false;
+            m_ProbeFoldHour   = m_GIHour; // what the resident lit table was folded for
+        }
+    }
+
     // Baked GI probe debug overlay — post-composite LDR (after TAA / tonemap,
     // before on-screen text): display-referred colors, no taaEnabled branching,
     // manual reverse-Z occlusion against the GBuffer depth. Includes the
@@ -1603,8 +1743,28 @@ void Application::Render()
     m_Renderer.GetCommandList()->SetDescriptorHeaps(_countof(descriptorHeaps), descriptorHeaps);
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), m_Renderer.GetCommandList());
 
+    // ---- Phase 0 readout: recording vs full frame, every 60 frames. ----
+    const auto mtT1 = std::chrono::high_resolution_clock::now();
+
     // End frame rendering (closes cmdList, executes on m_CommandQueue, presents, waits for GPU)
     m_Renderer.EndFrame();
+
+    const auto mtT2 = std::chrono::high_resolution_clock::now();
+    {
+        static uint64_t s_Frames = 0;
+        static double   s_RecMs = 0.0, s_FullMs = 0.0;
+        s_RecMs  += std::chrono::duration<double, std::milli>(mtT1 - mtT0).count();
+        s_FullMs += std::chrono::duration<double, std::milli>(mtT2 - mtT0).count();
+        if (++s_Frames % 60u == 0u)
+        {
+            std::cout << "[MT-Research] frame recording: " << (s_RecMs / 60.0)
+                      << " ms avg | full frame (record+execute+present+GPU wait): "
+                      << (s_FullMs / 60.0) << " ms avg"
+                      << (m_MultithreadedRecording ? "  [MT recording ON]" : "  [ST]")
+                      << std::endl;
+            s_RecMs = s_FullMs = 0.0;
+        }
+    }
 
     // MicroProfileFlip submits its own internal ResolveQueryData command list to the
     // same m_CommandQueue. It must run AFTER EndFrame() has already submitted (and the
@@ -1628,6 +1788,21 @@ void Application::RenderImGui()
 
     // RGB Color Picker for background
     ImGui::ColorEdit3("Background Color", m_Renderer.m_BackgroundColor);
+
+    // Multithreaded-recording research switch. The console prints the
+    // recording/full-frame averages every 60 frames either way, so the ST
+    // and MT numbers are directly comparable.
+    if (ImGui::Checkbox("MT Recording (research)", &m_MultithreadedRecording))
+    {
+        std::cout << "[MT-Research] recording mode -> "
+                  << (m_MultithreadedRecording ? "multithreaded (worker chunk)" : "single-threaded")
+                  << std::endl;
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Records Sky (+ BakedGI fold) and DDGI on two worker command\n"
+                          "lists at the same time, while the main thread records\n"
+                          "culling/GBuffer/lighting. The console prints the recording time\n"
+                          "every 60 frames; a MicroProfile dump shows the overlap.");
 
     ImGui::Checkbox("Enable Depth Pre-Pass", &m_EnableDepthPrePass);
 
