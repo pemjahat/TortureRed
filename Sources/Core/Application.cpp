@@ -144,6 +144,9 @@ void Application::Initialize()
     // gone (2026-11-06, option A follow-up). Nothing reads this; the sentinel
     // is published once here. The FIELD stays: FrameConstants is append-only.
     m_FrameConstants.bakedGISkyVisSRVIndex = 0xFFFFFFFFu;
+    m_FrameConstants.bakedGIProbeOffsetSRVIndex = BakedGI::kProbeOffsetNoSRV;
+    m_FrameConstants.bakedGIActiveProbeSRVIndex = BakedGI::kActiveProbeNoSRV;
+    m_FrameConstants.bakedGIActiveProbeCount = 0;
     m_FrameConstants.bakedGIDebugScale = 1.0f;
     // Ray-debug constants: the SRV index starts at the "no buffer" sentinel
     // (0xFFFFFFFF), not 0, because 0 is a legal descriptor index. The Ray Fan
@@ -618,6 +621,30 @@ void Application::Update(float deltaTime)
         m_FrameConstants.bakedGIProbeSkySRVIndex   = gi.IsValid() ? gi.GetLitSkySRVIndex() : 0u;
         m_FrameConstants.bakedGIProbeSunSRVIndex   = gi.IsValid() ? gi.GetLitSunSRVIndex() : 0u;
         m_FrameConstants.bakedGIProbeVisSRVIndex   = gi.IsValid() ? gi.GetVisibilitySRVIndex() : 0u;
+        m_FrameConstants.bakedGIProbeOffsetSRVIndex = gi.IsValid()
+            ? gi.GetProbeOffsetSRVIndex() : BakedGI::kProbeOffsetNoSRV;
+        if (m_BakedGIDebugView == 12 && gi.IsValid())
+        {
+            BakedGI::ProbeRegionQuery region = {};
+            region.center = m_Camera.GetPosition();
+            region.radius = m_BakedGIActiveRadius;
+            region.useFrustum = m_BakedGIActiveFrustum;
+            DirectX::XMStoreFloat4x4(&region.view, m_Camera.GetViewMatrix());
+            DirectX::XMFLOAT4X4 activeProj;
+            DirectX::XMStoreFloat4x4(&activeProj, m_Camera.GetProjMatrix());
+            region.tanHalfFovX = (activeProj._11 != 0.0f) ? (1.0f / activeProj._11) : 0.0f;
+            region.tanHalfFovY = (activeProj._22 != 0.0f) ? (1.0f / activeProj._22) : 0.0f;
+            region.nearZ = activeProj._43;
+            region.frustumMargin = BakedGI::kActiveFrustumMarginSpacings * gi.GetSpacing();
+            gi.SelectProbesInRegion(region);
+            m_FrameConstants.bakedGIActiveProbeSRVIndex = gi.GetActiveProbeSRVIndex();
+            m_FrameConstants.bakedGIActiveProbeCount = gi.GetActiveProbeCount();
+        }
+        else
+        {
+            m_FrameConstants.bakedGIActiveProbeSRVIndex = BakedGI::kActiveProbeNoSRV;
+            m_FrameConstants.bakedGIActiveProbeCount = 0;
+        }
         // Photon map (view 10). Published from the RESIDENT map's getters, the
         // same contract as the ray-debug fields: a label or a dot cannot
         // describe a state the deposits do not come from. No map publishes the
@@ -1033,6 +1060,8 @@ void Application::Render()
     const auto mtT0 = std::chrono::high_resolution_clock::now();
 
     m_Renderer.BeginFrame();
+    m_Renderer.UploadBakedGIProbeOffsets();
+    m_Renderer.UploadBakedGIActiveProbes();
 
     MICROPROFILE_SCOPEI("Render", "FrameCpu", MP_RED);
     MICROPROFILE_SCOPEGPUI("FrameGpu", MP_RED);
@@ -2519,6 +2548,7 @@ void Application::RenderImGui()
                     { "Cage Trace",             9 },
                     { "Photon Map",            10 },
                     { "Chebyshev Visibility",  11 },
+                    { "Active Region",         12 },
                 };
                 constexpr int kProbeViewCount = (int)IM_ARRAYSIZE(kProbeViews);
 
@@ -2558,6 +2588,9 @@ void Application::RenderImGui()
                                       "BLUE = newly bad: the old 1cm test said valid, DDGI's rule\n"
                                       "(>= 25% backfaces among 32 stable rays) kills it.\n"
                                       "Yellow = newly valid (old test killed it, DDGI keeps it).\n"
+                                      "Active Region: the same cubes. Orange (slightly larger) marks the probes\n"
+                                      "inside the radius around the camera. The rest keep the Placement colours.\n"
+                                      "Frustum also requires the camera frustum expanded by 1.5 spacings.\n"
                                       "Lit Irradiance: SH ball per probe — each sphere point evaluates the probe's lit SH9 at its own normal (directional structure of the baked+lit field).\n"
                                       "Lit Sky / Lit Sun Source: same ball reading the update-pass SPLIT buffers —\n"
                                       "sky = sky bounces + occluded sky direct (V-gated), sun = sun bounces only (direct sun never enters probes).\n"
@@ -2604,6 +2637,23 @@ void Application::RenderImGui()
                                       "that soften the rejection — the penumbra signal), Chebyshev at 1x spacing (the\n"
                                       "weight a receiver one spacing away would get: the leak-hunting channel — a\n"
                                       "corner-band or seam artifact reads as an unexpected bright direction).");
+
+                if (m_BakedGIDebugView == 12)
+                {
+                    ImGui::SetNextItemWidth(180.f);
+                    ImGui::SliderFloat("Active Radius (m)", &m_BakedGIActiveRadius, 0.5f, 20.0f, "%.2f");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Sphere around the camera. A probe is orange when its\n"
+                                          "offset world position is inside this radius.\n"
+                                          "The list caps at 4096 probes and keeps the closest ones.");
+                    ImGui::Checkbox("Frustum", &m_BakedGIActiveFrustum);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Also require the camera frustum, expanded by 1.5 probe\n"
+                                          "spacings, so a visible pixel's 8-corner cage stays in the set.\n"
+                                          "The radius test still applies.");
+                    const BakedGI& regionGI = m_Renderer.GetBakedGI();
+                    ImGui::Text("%u probes in the active list", regionGI.GetActiveProbeCount());
+                }
 
                 if (m_BakedGIDebugView == 11)
                 {

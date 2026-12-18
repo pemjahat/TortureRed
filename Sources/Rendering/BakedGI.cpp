@@ -29,11 +29,11 @@
 //   BakedGIUpdateParams  (BakedGI_Update.hlsl): 0, 12, 16, 32, 60, 64
 //     and, after the option-A fold-V removal: skyMatrixUAVIdx 68, Size 72.
 //   BakedGIVisParams     (BakedGI_Visibility.hlsl): skyVisBinsUAVIdx 40,
-//                            Size 44 (the SH9 field's slot is retired)
+//                            probeOffsetSRVIdx 44, Size 48
 //   BakedGIBakeParams    (BakedGI_Bake.hlsl):   seedDir 68, sunState 72,
-//                            batchIndex 76, Size 80
+//                            batchIndex 76, probeOffsetSRVIdx 80, Size 84
 //   BakedGIRayDebugParams (BakedGI_RayDebug.hlsl): seedDir 56, sunState 60,
-//                            source 64, Size 68
+//                            source 64, probeOffsetSRVIdx 68, Size 72
 // Every field in these blocks is a 4-byte scalar, so these are plain cumulative
 // sums; the guards exist to catch a field inserted in the middle.
 // =============================================================================
@@ -53,17 +53,21 @@ static_assert(sizeof(BakedGIUpdateParams)                      == 72, "update pa
 // 11 dwords leave room.
 static_assert(offsetof(BakedGIVisParams, metaUAVIdx)           == 36, "vis params: meta UAV moved");
 static_assert(offsetof(BakedGIVisParams, skyVisBinsUAVIdx)     == 40, "vis params: sky-vis bins UAV moved");
-static_assert(sizeof(BakedGIVisParams)                         == 44, "vis params: size changed");
+static_assert(offsetof(BakedGIVisParams, probeOffsetSRVIdx)    == 44, "vis params: probe offset SRV moved");
+static_assert(sizeof(BakedGIVisParams)                         == 48, "vis params: size changed");
 
 static_assert(offsetof(BakedGIBakeParams, seedDir)             == 68, "bake params: seedDir moved");
 static_assert(offsetof(BakedGIBakeParams, sunState)            == 72, "bake params: sunState moved");
 static_assert(offsetof(BakedGIBakeParams, batchIndex)          == 76, "bake params: batchIndex moved");
-static_assert(sizeof(BakedGIBakeParams)                        == 80, "bake params: size changed");
+static_assert(offsetof(BakedGIBakeParams, probeOffsetSRVIdx)   == 80, "bake params: probe offset SRV moved");
+static_assert(sizeof(BakedGIBakeParams)                        == 84, "bake params: size changed");
+static_assert(sizeof(BakedGIBakeParams) <= sizeof(DDGIParams), "bake params exceed root slot 12");
 
 static_assert(offsetof(BakedGIRayDebugParams, seedDir)         == 56, "ray-debug params: seedDir moved");
 static_assert(offsetof(BakedGIRayDebugParams, sunState)        == 60, "ray-debug params: sunState moved");
 static_assert(offsetof(BakedGIRayDebugParams, source)          == 64, "ray-debug params: source moved");
-static_assert(sizeof(BakedGIRayDebugParams)                    == 68, "ray-debug params: size changed");
+static_assert(offsetof(BakedGIRayDebugParams, probeOffsetSRVIdx) == 68, "ray-debug params: probe offset SRV moved");
+static_assert(sizeof(BakedGIRayDebugParams)                    == 72, "ray-debug params: size changed");
 
 static_assert(offsetof(FrameConstants, bakedGIUseFilled)       == 1168, "runtime FILLED flag moved");
 // The two ray-debug source fields are appended after the last 4-byte scalar,
@@ -92,7 +96,10 @@ static_assert(offsetof(FrameConstants, bakedGIAmbientSky)            == 1208, "a
 static_assert(offsetof(FrameConstants, bakedGIMomentsChannel)        == 1212, "moments-channel field moved");
 // Probe-debug overlay composite. Measured with dxc on BakedGI_Debug.hlsl too.
 static_assert(offsetof(FrameConstants, bakedGIDebugOverlaySRVIndex) == 1216, "debug overlay SRV moved");
-static_assert(sizeof(FrameConstants)                           == 1220, "FrameConstants size changed");
+static_assert(offsetof(FrameConstants, bakedGIProbeOffsetSRVIndex) == 1220, "probe offset SRV moved");
+static_assert(offsetof(FrameConstants, bakedGIActiveProbeSRVIndex) == 1224, "active probe SRV moved");
+static_assert(offsetof(FrameConstants, bakedGIActiveProbeCount)    == 1228, "active probe count moved");
+static_assert(sizeof(FrameConstants)                           == 1232, "FrameConstants size changed");
 // The retired SH9 sky-visibility SRV index. The FIELD is permanently inert
 // (the V views that read it are gone; FrameConstants is append-only), and the
 // assert keeps the offset stable for the fields after it. Measured with dxc:
@@ -467,7 +474,7 @@ bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdLis
                          D3D12_GPU_VIRTUAL_ADDRESS drawNodesAddress,
                          D3D12_GPU_VIRTUAL_ADDRESS indicesAddress,
                          D3D12_GPU_VIRTUAL_ADDRESS verticesAddress,
-                         float spacing)
+                         float spacing, bool preserveOffsets)
 {
     if (!device || !cmdList || !rootSignature || !model || !m_BakePSO)
         return false;
@@ -507,6 +514,12 @@ bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdLis
         mx = { sceneMax.x + spacing, sceneMax.y + spacing, sceneMax.z + spacing };
     }
 
+    const uint32_t prevDimX = m_DimX, prevDimY = m_DimY, prevDimZ = m_DimZ;
+    const uint32_t prevCount = m_ProbeCount;
+    const float prevSpacing = m_Spacing;
+    const DirectX::XMFLOAT3 prevMin = m_GridMin;
+    const bool prevOffsets = (m_ProbeOffsetsCPU.size() == prevCount) && (prevCount != 0u);
+
     m_Spacing = spacing;
     for (uint32_t guard = 0; guard < 32; ++guard)
     {
@@ -521,6 +534,17 @@ bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdLis
     m_ProbeCount = m_DimX * m_DimY * m_DimZ;
     m_GridMin = mn;
     m_Valid = false; // set at the end; the buffers below are the source of truth
+
+    const bool sameOffsetGrid = preserveOffsets && prevOffsets
+        && m_DimX == prevDimX && m_DimY == prevDimY && m_DimZ == prevDimZ
+        && m_ProbeCount == prevCount
+        && std::fabs(m_Spacing - prevSpacing) <= 1e-6f
+        && std::fabs(m_GridMin.x - prevMin.x) <= 1e-4f
+        && std::fabs(m_GridMin.y - prevMin.y) <= 1e-4f
+        && std::fabs(m_GridMin.z - prevMin.z) <= 1e-4f;
+    if (!sameOffsetGrid)
+        m_ProbeOffsetsCPU.assign(m_ProbeCount, DirectX::XMFLOAT4{ 0.0f, 0.0f, 0.0f, 0.0f });
+    m_ProbeOffsetsDirty = true;
 
     // The grid identity is (re)established. Bumped here rather than on the
     // success path so the cache-load early return below is covered too: both
@@ -554,6 +578,7 @@ bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdLis
 
     if (!CreateProbeBuffers())
         return false;
+    RecordProbeOffsetUpload(cmdList);
     // The per-bin sky-visibility payload, reported once for each bake. 64 B for
     // each probe: the fetch-side sky ambient reads it through the cage weights.
     std::cout << "[BakedGI] sky-visibility bins buffer: " << GetSkyVisBinsBytes() << " B ("
@@ -596,6 +621,7 @@ bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdLis
         vp.visUAVIdx  = (uint32_t)m_Visibility.uavIndex;
         vp.metaUAVIdx = (uint32_t)m_Meta.uavIndex;
         vp.skyVisBinsUAVIdx = (uint32_t)m_SkyVisBins.uavIndex;
+        vp.probeOffsetSRVIdx = GetProbeOffsetSRVIndex();
 
         cmdList->SetComputeRoot32BitConstants(12, sizeof(BakedGIVisParams) / 4, &vp, 0);
         cmdList->SetPipelineState(m_VisBakePSO.Get());
@@ -641,6 +667,7 @@ bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdLis
         // the reference the sun table is compared against, so this pass keeps the
         // shipped seed even when the caller pairs the sun with a bin.
         p.seedDir            = kSunSeedOwnDir;
+        p.probeOffsetSRVIdx  = GetProbeOffsetSRVIndex();
 
         // Each batch overwrites or updates the running mean in the same output
         // record. The other ping-pong buffer remains the feedback source.
@@ -1341,6 +1368,7 @@ bool BakedGI::RecordRayDebug(ID3D12Device* device, ID3D12GraphicsCommandList* cm
     // dispatch takes the bin from each group's own index, which is what lets ONE
     // dispatch fill all 16 groups.
     p.source       = (uint32_t)m_RayDebugSource;
+    p.probeOffsetSRVIdx = GetProbeOffsetSRVIndex();
 
     // SUN: replay ONE sun hour state. Its feedback AND its stored record both come
     // from the sun table (stride kSunStates, indexed by sunState), which is what the
@@ -1934,9 +1962,18 @@ uint32_t BakedGI::FindNearestValidProbes(const DirectX::XMFLOAT3& point, uint32_
 
         uint32_t cx = 0, cy = 0, cz = 0;
         cellOf(p, cx, cy, cz);
-        const float dx = m_GridMin.x + (float)cx * m_Spacing - point.x;
-        const float dy = m_GridMin.y + (float)cy * m_Spacing - point.y;
-        const float dz = m_GridMin.z + (float)cz * m_Spacing - point.z;
+        float px = m_GridMin.x + (float)cx * m_Spacing;
+        float py = m_GridMin.y + (float)cy * m_Spacing;
+        float pz = m_GridMin.z + (float)cz * m_Spacing;
+        if (p < m_ProbeOffsetsCPU.size())
+        {
+            px += m_ProbeOffsetsCPU[p].x;
+            py += m_ProbeOffsetsCPU[p].y;
+            pz += m_ProbeOffsetsCPU[p].z;
+        }
+        const float dx = px - point.x;
+        const float dy = py - point.y;
+        const float dz = pz - point.z;
         const float d2 = dx * dx + dy * dy + dz * dz;
 
         if (heap.size() < k)
@@ -1967,6 +2004,12 @@ uint32_t BakedGI::FindNearestValidProbes(const DirectX::XMFLOAT3& point, uint32_
         np.center = { m_GridMin.x + (float)np.cellX * m_Spacing,
                       m_GridMin.y + (float)np.cellY * m_Spacing,
                       m_GridMin.z + (float)np.cellZ * m_Spacing };
+        if (np.index < m_ProbeOffsetsCPU.size())
+        {
+            np.center.x += m_ProbeOffsetsCPU[np.index].x;
+            np.center.y += m_ProbeOffsetsCPU[np.index].y;
+            np.center.z += m_ProbeOffsetsCPU[np.index].z;
+        }
         np.distance = std::sqrt(e.first);
         out.push_back(np);
     }
@@ -2036,12 +2079,221 @@ bool BakedGI::CreateProbeBuffers()
         // (Vis.skyVisBinsUAVIdx), part of the required chain. The runtime
         // fetch reads it through the receiver's cage weights.
         !CreateStructuredBuffer(m_SkyVisBins, sizeof(float), (uint64_t)m_ProbeCount * kSkyVisBinsPerProbe,
-                                D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "SB_BakedGISkyVisBins"))
+                                D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "SB_BakedGISkyVisBins") ||
+        !CreateStructuredBuffer(m_ProbeOffsets, sizeof(float) * 4, m_ProbeCount,
+                                D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, "SB_BakedGIProbeOffsets") ||
+        !CreateBuffer(m_ProbeOffsetUpload, (UINT64)m_ProbeCount * sizeof(float) * 4,
+                      D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false, false,
+                      "UB_BakedGIProbeOffsets") ||
+        !CreateStructuredBuffer(m_ActiveProbes, sizeof(uint32_t), kMaxActiveProbes,
+                                D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, "SB_BakedGIActiveProbes") ||
+        !CreateBuffer(m_ActiveProbeUpload, (UINT64)kMaxActiveProbes * sizeof(uint32_t),
+                      D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false, false,
+                      "UB_BakedGIActiveProbes"))
     {
         std::cerr << "[BakedGI] Failed to create probe buffers" << std::endl;
         return false;
     }
+    m_ProbeOffsetsDirty = true;
+    m_ActiveProbesDirty = true;
     return true;
+}
+
+bool BakedGI::ClampProbeOffset(DirectX::XMFLOAT3& offset) const
+{
+    const float limit = kProbeOffsetLimit * m_Spacing;
+    const float lenSq = offset.x * offset.x + offset.y * offset.y + offset.z * offset.z;
+    const float limitSq = limit * limit;
+    if (!(lenSq > limitSq))
+        return false;
+    const float scale = limit / std::sqrt(lenSq);
+    offset.x *= scale;
+    offset.y *= scale;
+    offset.z *= scale;
+    return true;
+}
+
+bool BakedGI::SetProbeOffset(uint32_t probe, const DirectX::XMFLOAT3& requested,
+                             DirectX::XMFLOAT3* applied, bool* wasClamped)
+{
+    if (wasClamped)
+        *wasClamped = false;
+    if (!m_ProbeOffsets.resource || probe >= m_ProbeCount || probe >= m_ProbeOffsetsCPU.size())
+        return false;
+    if (!std::isfinite(requested.x) || !std::isfinite(requested.y) || !std::isfinite(requested.z))
+        return false;
+
+    DirectX::XMFLOAT3 stored = requested;
+    const bool clamped = ClampProbeOffset(stored);
+    if (wasClamped)
+        *wasClamped = clamped;
+    if (applied)
+        *applied = stored;
+
+    DirectX::XMFLOAT4& dst = m_ProbeOffsetsCPU[probe];
+    if (dst.x != stored.x || dst.y != stored.y || dst.z != stored.z)
+    {
+        dst = { stored.x, stored.y, stored.z, 0.0f };
+        m_ProbeOffsetsDirty = true;
+    }
+    return true;
+}
+
+DirectX::XMFLOAT3 BakedGI::GetProbeOffset(uint32_t probe) const
+{
+    if (probe >= m_ProbeOffsetsCPU.size())
+        return { 0.0f, 0.0f, 0.0f };
+    const DirectX::XMFLOAT4& o = m_ProbeOffsetsCPU[probe];
+    return { o.x, o.y, o.z };
+}
+
+uint32_t BakedGI::GetProbeOffsetSRVIndex() const
+{
+    if (!m_ProbeOffsets.resource || m_ProbeOffsets.srvIndex < 0)
+        return kProbeOffsetNoSRV;
+    return (uint32_t)m_ProbeOffsets.srvIndex;
+}
+
+void BakedGI::RecordProbeOffsetUpload(ID3D12GraphicsCommandList* cmdList)
+{
+    if (!cmdList || !m_ProbeOffsetsDirty || !m_ProbeOffsets.resource || !m_ProbeOffsetUpload.cpuPtr)
+        return;
+    if (m_ProbeOffsetsCPU.size() != m_ProbeCount)
+        return;
+
+    const UINT64 bytes = (UINT64)m_ProbeCount * sizeof(DirectX::XMFLOAT4);
+    memcpy(m_ProbeOffsetUpload.cpuPtr, m_ProbeOffsetsCPU.data(), (size_t)bytes);
+    m_ProbeOffsets.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
+    cmdList->CopyBufferRegion(m_ProbeOffsets.resource.Get(), 0,
+                              m_ProbeOffsetUpload.resource.Get(), 0, bytes);
+    m_ProbeOffsets.Transition(cmdList,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    m_ProbeOffsetsDirty = false;
+}
+
+uint32_t BakedGI::GetActiveProbeSRVIndex() const
+{
+    if (!m_ActiveProbes.resource || m_ActiveProbes.srvIndex < 0)
+        return kActiveProbeNoSRV;
+    return (uint32_t)m_ActiveProbes.srvIndex;
+}
+
+namespace {
+
+bool ProbeInsideExpandedFrustum(const DirectX::XMFLOAT3& world, const BakedGI::ProbeRegionQuery& query)
+{
+    const DirectX::XMVECTOR p = DirectX::XMVector3TransformCoord(
+        DirectX::XMLoadFloat3(&world), DirectX::XMLoadFloat4x4(&query.view));
+    const float x = DirectX::XMVectorGetX(p);
+    const float y = DirectX::XMVectorGetY(p);
+    const float z = DirectX::XMVectorGetZ(p);
+    const float margin = std::max(0.0f, query.frustumMargin);
+    const float tx = query.tanHalfFovX;
+    const float ty = query.tanHalfFovY;
+    // RH view looks down -Z. Each side plane passes through the camera.
+    // Inside the expanded plane: the inward half-space, loosened by `margin`.
+    if (x + z * tx > margin) return false;
+    if (-x + z * tx > margin) return false;
+    if (y + z * ty > margin) return false;
+    if (-y + z * ty > margin) return false;
+    if (-z + margin < query.nearZ) return false;
+    return true;
+}
+
+} // namespace
+
+uint32_t BakedGI::SelectProbesInRegion(const ProbeRegionQuery& query)
+{
+    std::vector<uint32_t> next;
+    const bool finite = std::isfinite(query.center.x) && std::isfinite(query.center.y) &&
+                        std::isfinite(query.center.z) && std::isfinite(query.radius);
+    if (finite && query.radius > 0.0f && m_ProbeCount != 0u && m_Spacing > 0.0f &&
+        m_DimX != 0u && m_DimY != 0u && m_DimZ != 0u)
+    {
+        const float r = query.radius;
+        const float pad = m_Spacing; // one cell, so a 0.45-spacing offset cannot fall outside the walk
+        const int x0 = std::max(0, (int)std::floor((query.center.x - r - pad - m_GridMin.x) / m_Spacing));
+        const int y0 = std::max(0, (int)std::floor((query.center.y - r - pad - m_GridMin.y) / m_Spacing));
+        const int z0 = std::max(0, (int)std::floor((query.center.z - r - pad - m_GridMin.z) / m_Spacing));
+        const int x1 = std::min((int)m_DimX - 1, (int)std::ceil((query.center.x + r + pad - m_GridMin.x) / m_Spacing));
+        const int y1 = std::min((int)m_DimY - 1, (int)std::ceil((query.center.y + r + pad - m_GridMin.y) / m_Spacing));
+        const int z1 = std::min((int)m_DimZ - 1, (int)std::ceil((query.center.z + r + pad - m_GridMin.z) / m_Spacing));
+
+        const bool frustum = query.useFrustum &&
+                             std::isfinite(query.tanHalfFovX) && std::isfinite(query.tanHalfFovY) &&
+                             query.tanHalfFovX > 0.0f && query.tanHalfFovY > 0.0f;
+
+        std::vector<std::pair<float, uint32_t>> hits;
+        const float r2 = r * r;
+        for (int z = z0; z <= z1; ++z)
+        {
+            for (int y = y0; y <= y1; ++y)
+            {
+                for (int x = x0; x <= x1; ++x)
+                {
+                    const uint32_t probe = ((uint32_t)z * m_DimY + (uint32_t)y) * m_DimX + (uint32_t)x;
+                    if (probe >= m_ProbeCount)
+                        continue;
+                    DirectX::XMFLOAT3 pos = {
+                        m_GridMin.x + (float)x * m_Spacing,
+                        m_GridMin.y + (float)y * m_Spacing,
+                        m_GridMin.z + (float)z * m_Spacing };
+                    if (probe < m_ProbeOffsetsCPU.size())
+                    {
+                        pos.x += m_ProbeOffsetsCPU[probe].x;
+                        pos.y += m_ProbeOffsetsCPU[probe].y;
+                        pos.z += m_ProbeOffsetsCPU[probe].z;
+                    }
+                    const float dx = pos.x - query.center.x;
+                    const float dy = pos.y - query.center.y;
+                    const float dz = pos.z - query.center.z;
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 > r2)
+                        continue;
+                    if (frustum && !ProbeInsideExpandedFrustum(pos, query))
+                        continue;
+                    hits.emplace_back(d2, probe);
+                }
+            }
+        }
+
+        if (hits.size() > kMaxActiveProbes)
+        {
+            std::nth_element(hits.begin(), hits.begin() + kMaxActiveProbes, hits.end());
+            hits.resize(kMaxActiveProbes);
+        }
+        next.reserve(hits.size());
+        for (const std::pair<float, uint32_t>& h : hits)
+            next.push_back(h.second);
+        std::sort(next.begin(), next.end());
+    }
+
+    if (next != m_ActiveProbesCPU)
+    {
+        m_ActiveProbesCPU = std::move(next);
+        m_ActiveProbesDirty = true;
+    }
+    return (uint32_t)m_ActiveProbesCPU.size();
+}
+
+void BakedGI::RecordActiveProbeUpload(ID3D12GraphicsCommandList* cmdList)
+{
+    if (!cmdList || !m_ActiveProbesDirty || !m_ActiveProbes.resource || !m_ActiveProbeUpload.cpuPtr)
+        return;
+    const uint32_t n = (uint32_t)m_ActiveProbesCPU.size();
+    if (n == 0u || n > kMaxActiveProbes)
+    {
+        m_ActiveProbesDirty = false;
+        return;
+    }
+    const UINT64 bytes = (UINT64)n * sizeof(uint32_t);
+    memcpy(m_ActiveProbeUpload.cpuPtr, m_ActiveProbesCPU.data(), (size_t)bytes);
+    m_ActiveProbes.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
+    cmdList->CopyBufferRegion(m_ActiveProbes.resource.Get(), 0,
+                              m_ActiveProbeUpload.resource.Get(), 0, bytes);
+    // The debug overlay reads the list from the vertex shader.
+    m_ActiveProbes.Transition(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    m_ActiveProbesDirty = false;
 }
 
 // Debug-only capture, created on the dispatch path only: the term snapshots and
@@ -2270,6 +2522,7 @@ bool BakedGI::TryLoadCache(ID3D12Device* device, ID3D12GraphicsCommandList* cmdL
     m_FinalSunResponse = m_FinalResponse;
     m_SunResponseValid = (m_SunResponse[0].resource != nullptr);
 
+    RecordProbeOffsetUpload(cmdList);
     m_LoadedFromCache = true;
     m_Valid = true;
     std::cout << "[BakedGI] Probe cache hit: " << m_ProbeCount << " probes ("

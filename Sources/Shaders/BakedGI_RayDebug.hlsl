@@ -145,7 +145,8 @@ groupshared int   g_slot[TOTAL_BAKE_RAYS]; // record slot; -1 = not written
 // report a MISMATCH that is purely an addressing difference.
 float3 EvalResponseIndirect(StructuredBuffer<float4> resp, StructuredBuffer<float2> vis,
                             uint stride, uint idx,
-                            float3 worldPos, float3 n, uint3 dims, float3 gridMin, float spacing)
+                            float3 worldPos, float3 n, uint3 dims, float3 gridMin, float spacing,
+                            uint offsetSRVIdx)
 {
     // xq drives the trilinear CELL and the Chebyshev DISTANCE only; the
     // backface plane comes from the unpushed hit. Mirrors BakedGI_Bake.hlsl.
@@ -166,7 +167,7 @@ float3 EvalResponseIndirect(StructuredBuffer<float4> resp, StructuredBuffer<floa
         float w = w3.x * w3.y * w3.z;
 
         uint flat = BakedGIFlatten(base + off, dims);
-        float3 p  = gridMin + float3(base + off) * spacing;
+        float3 p  = BakedGIProbeWorldPos(flat, uint3(base + off), gridMin, spacing, offsetSRVIdx);
 
         float3 toProbe = p - xq;
         float  dist    = length(toProbe);
@@ -211,7 +212,8 @@ float3 EvalResponseIndirect(StructuredBuffer<float4> resp, StructuredBuffer<floa
 // above: the anti-drift rule now covers a pair of formats, one per table.
 float EvalResponseIndirectMono(StructuredBuffer<float> resp, StructuredBuffer<float2> vis,
                                uint stride, uint idx,
-                               float3 worldPos, float3 n, uint3 dims, float3 gridMin, float spacing)
+                               float3 worldPos, float3 n, uint3 dims, float3 gridMin, float spacing,
+                               uint offsetSRVIdx)
 {
     float3 xq = worldPos + n * (0.1f * spacing);
 
@@ -230,7 +232,7 @@ float EvalResponseIndirectMono(StructuredBuffer<float> resp, StructuredBuffer<fl
         float w = w3.x * w3.y * w3.z;
 
         uint flat = BakedGIFlatten(base + off, dims);
-        float3 p  = gridMin + float3(base + off) * spacing;
+        float3 p  = BakedGIProbeWorldPos(flat, uint3(base + off), gridMin, spacing, offsetSRVIdx);
 
         float3 toProbe = p - xq;
         float  dist    = length(toProbe);
@@ -440,7 +442,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     const uint probe = RayDbg.probeIndex;
 
     const uint3 cell = uint3(probe % dims.x, (probe / dims.x) % dims.y, probe / (dims.x * dims.y));
-    const float3 probePos = gridMin + float3(cell) * spacing;
+    const float3 probePos = BakedGIProbeWorldPos(probe, cell, gridMin, spacing, RayDbg.probeOffsetSRVIdx);
 
     // -------------------------------------------------------------------------
     // WHICH DELTA SOURCE, and therefore which table, stride, record index,
@@ -678,7 +680,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 if (skySource)
                 {
                     const float efbM = EvalResponseIndirectMono(respPrevMono, visMom, kRespStride, kRespIdx,
-                                                                p.worldPos, p.normal, dims, gridMin, spacing);
+                                                                p.worldPos, p.normal, dims, gridMin, spacing,
+                                                                RayDbg.probeOffsetSRVIdx);
                     const float lM = Luminance(p.albedo) / PI * (p.NdotD * p.Vhit + efbM);
                     Efb = efbM.xxx;
                     L   = lM.xxx;
@@ -692,7 +695,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 else
                 {
                     const float3 efbRGB = EvalResponseIndirect(respPrevRGB, visMom, kRespStride, kRespIdx,
-                                                               p.worldPos, p.normal, dims, gridMin, spacing);
+                                                               p.worldPos, p.normal, dims, gridMin, spacing,
+                                                               RayDbg.probeOffsetSRVIdx);
                     const float3 lRGB = p.albedo / PI * (p.NdotD * p.Vhit + efbRGB);
                     Efb = efbRGB;
                     L   = lRGB;

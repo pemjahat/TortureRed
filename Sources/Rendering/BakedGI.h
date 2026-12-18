@@ -185,6 +185,9 @@ public:
     // Renderer::BakeGIProbes wrapper follows the BuildAccelerationStructures
     // reset/record/ExecuteCommandList pattern, so buffers are never in flight
     // when released.
+    // preserveOffsets keeps the CPU offset shadow only when this bake's grid
+    // (dims, spacing, origin, count) matches the shadow. Any other grid zeros it.
+    // The default rebuild starts from the lattice.
     bool RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
                     ID3D12RootSignature* rootSignature, Model* model,
                     D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
@@ -193,7 +196,7 @@ public:
                     D3D12_GPU_VIRTUAL_ADDRESS drawNodesAddress,
                     D3D12_GPU_VIRTUAL_ADDRESS indicesAddress,
                     D3D12_GPU_VIRTUAL_ADDRESS verticesAddress,
-                    float spacing);
+                    float spacing, bool preserveOffsets = false);
 
     // Per-frame: fold the live sun/sky state into the lit-probe buffer.
     // hour selects the two baked sun states that bracket it. The sky term reads
@@ -214,6 +217,49 @@ public:
     uint32_t          GetDimX() const { return m_DimX; }
     uint32_t          GetDimY() const { return m_DimY; }
     uint32_t          GetDimZ() const { return m_DimZ; }
+
+    // Sphere bound on a probe offset, in units of spacing. Strictly inside
+    // DDGI's half-spacing sphere so two neighbors cannot cross.
+    static constexpr float    kProbeOffsetLimit = 0.45f;
+    static constexpr uint32_t kProbeOffsetNoSRV = 0xFFFFFFFFu;
+
+    // Camera-region selection. The list is the set a later partial rebake
+    // will update. This step only builds it and the debug view reads it.
+    // kActiveFrustumMarginSpacings expands the optional frustum so a visible
+    // pixel's 8-corner cage stays inside the set. The radius test still applies.
+    static constexpr uint32_t kMaxActiveProbes = 4096u;
+    static constexpr uint32_t kActiveProbeNoSRV = 0xFFFFFFFFu;
+    static constexpr float    kActiveFrustumMarginSpacings = 1.5f;
+
+    struct ProbeRegionQuery {
+        DirectX::XMFLOAT3 center;
+        float radius = 0.0f;
+        bool  useFrustum = false;
+        DirectX::XMFLOAT4X4 view; // world to view (RH, camera looks down -Z)
+        float tanHalfFovX = 0.0f;
+        float tanHalfFovY = 0.0f;
+        float nearZ = 0.0f;
+        float frustumMargin = 0.0f; // world units
+    };
+
+    // Rebuilds the sorted probe-index list. Returns the count kept.
+    // A non-finite centre or radius, or a radius <= 0, clears the list.
+    uint32_t          SelectProbesInRegion(const ProbeRegionQuery& query);
+    uint32_t          GetActiveProbeCount() const { return (uint32_t)m_ActiveProbesCPU.size(); }
+    uint32_t          GetActiveProbeSRVIndex() const;
+    void              RecordActiveProbeUpload(ID3D12GraphicsCommandList* cmdList);
+
+    // CPU shadow. RecordProbeOffsetUpload copies it to the GPU buffer.
+    // Returns false when probe is out of range, no buffer exists, or a
+    // component is not finite. A request longer than the sphere is scaled
+    // onto it; wasClamped reports that. applied receives the stored value.
+    bool              SetProbeOffset(uint32_t probe, const DirectX::XMFLOAT3& requested,
+                                     DirectX::XMFLOAT3* applied = nullptr,
+                                     bool* wasClamped = nullptr);
+    DirectX::XMFLOAT3 GetProbeOffset(uint32_t probe) const;
+    uint32_t          GetProbeOffsetSRVIndex() const;
+    bool              HasProbeOffsets() const { return m_ProbeOffsets.resource != nullptr; }
+    void              RecordProbeOffsetUpload(ID3D12GraphicsCommandList* cmdList);
     uint32_t          GetLitSRVIndex() const { return (uint32_t)m_LitProbes.srvIndex; }
     uint32_t          GetLitSkySRVIndex() const { return (uint32_t)m_LitProbesSky.srvIndex; }
     uint32_t          GetLitSunSRVIndex() const { return (uint32_t)m_LitProbesSun.srvIndex; }
@@ -829,6 +875,8 @@ private:
     // including the per-probe sun response pair. There is no variant that skips
     // the sun: the fold always has two hour states to interpolate.
     bool CreateProbeBuffers();
+    // Scales offset onto the kProbeOffsetLimit sphere. Returns true when it moved.
+    bool ClampProbeOffset(DirectX::XMFLOAT3& offset) const;
     // Debug-only outputs of the bake: the per-term transport snapshots
     // (m_ResponseIter, kIterSnapshotCount tables) and the folded per-probe
     // response balls (m_EfbBall, kBakeIterations). Created on the DISPATCH path
@@ -864,6 +912,17 @@ private:
     GPUBuffer m_LitProbesSun; // per-frame lit SH9 RGB, sun-sourced split (debug)
     GPUBuffer m_Meta;      // per-probe validity (bit 0)
     GPUBuffer m_Visibility; // per-probe octahedral 16x16 depth moments (padded 18x18, float2 (M1, M2))
+    GPUBuffer m_ProbeOffsets;       // float4 xyz per probe, lattice + this = world position
+    GPUBuffer m_ProbeOffsetUpload;  // upload heap, persistently mapped
+    std::vector<DirectX::XMFLOAT4> m_ProbeOffsetsCPU;
+    bool      m_ProbeOffsetsDirty = false;
+
+    // Sorted probe indices for the camera region. Capacity is kMaxActiveProbes,
+    // created with the probe buffers. The debug view binary-searches it.
+    GPUBuffer m_ActiveProbes;
+    GPUBuffer m_ActiveProbeUpload;
+    std::vector<uint32_t> m_ActiveProbesCPU;
+    bool      m_ActiveProbesDirty = false;
     // Per-bin sky visibility (option A): the open-ray fraction of each of the
     // 16 fold bins, 16 floats for each probe. Written by the visibility
     // dispatch (groupshared counters over the same 1024 rays), so it shares

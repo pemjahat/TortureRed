@@ -1088,7 +1088,7 @@ void Renderer::CreateBakedGIPipelines()
     m_BakedGI.CreatePipelines(m_Device.Get(), m_RootSignature.Get());
 }
 
-bool Renderer::BakeGIProbes(Model* model, float spacing)
+bool Renderer::BakeGIProbes(Model* model, float spacing, bool preserveOffsets)
 {
     if (!m_RayTracingSupported || !model)
         return false;
@@ -1106,7 +1106,7 @@ bool Renderer::BakeGIProbes(Model* model, float spacing)
                                     model->GetDrawNodeBufferAddress(),
                                     model->GetGlobalIndexBufferAddress(),
                                     model->GetGlobalVertexBufferAddress(),
-                                    spacing);
+                                    spacing, preserveOffsets);
     if (ok)
     {
         // Probe disk cache — off while BakedGI::kProbeCacheEnabled is false.
@@ -1129,6 +1129,16 @@ bool Renderer::BakeGIProbes(Model* model, float spacing)
         m_BakedGI.LogBakeStats();
     }
     return ok;
+}
+
+void Renderer::UploadBakedGIProbeOffsets()
+{
+    m_BakedGI.RecordProbeOffsetUpload(m_CommandList.Get());
+}
+
+void Renderer::UploadBakedGIActiveProbes()
+{
+    m_BakedGI.RecordActiveProbeUpload(m_CommandList.Get());
 }
 
 bool Renderer::PhotonBakeGI(Model* model, uint32_t sunState, uint32_t raysPerAxis)
@@ -1258,7 +1268,8 @@ void Renderer::DrawBakedGIProbeDebug(const FrameConstants& frame, uint32_t outpu
         if (!pso)
             return;
 
-        // Geometry per view: cube (36 verts) for placement, UV spheres
+        // Geometry per view: cube (36 verts) for placement and the active
+        // region (view 12), UV spheres
         // (8x8x6 = 384 verts) for the ball views (2 lit irradiance, 5 lit
         // sky, 6 lit sun, 8 Efb contribution, 11 Chebyshev visibility), per-
         // direction instances for the one per-direction ray view (7 ray fan,

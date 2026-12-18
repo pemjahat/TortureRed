@@ -60,7 +60,7 @@ void main(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID)
     uint3 dims = uint3(Vis.dimX, Vis.dimY, Vis.dimZ);
     uint3 cell = uint3(probe % dims.x, (probe / dims.x) % dims.y, probe / (dims.x * dims.y));
     float3 gridMin  = float3(Vis.gridMinX, Vis.gridMinY, Vis.gridMinZ);
-    float3 probePos = gridMin + float3(cell) * Vis.spacing;
+    float3 probePos = BakedGIProbeWorldPos(probe, cell, gridMin, Vis.spacing, Vis.probeOffsetSRVIdx);
 
     // --- Probe classification (DDGI criteria, NO relocation) — one lane.
     //

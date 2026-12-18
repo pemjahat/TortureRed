@@ -99,7 +99,11 @@ public:
     // interpolate. The state directions come from
     // BakedGI::SunDirectionAtHourCPU, not from a caller argument: the sun is the
     // hour, so a live direction must not reach the bake.
-    bool BakeGIProbes(class Model* model, float spacing);
+    bool BakeGIProbes(class Model* model, float spacing, bool preserveOffsets = false);
+    // Copies a dirty probe-offset shadow onto the GPU. No-op when nothing changed.
+    void UploadBakedGIProbeOffsets();
+    // Copies a dirty active-probe index list onto the GPU. No-op when nothing changed.
+    void UploadBakedGIActiveProbes();
     // On-demand ray-debug re-trace of ONE probe. Debug only; the caller runs it
     // on a synced GPU (the BakeGIProbes pattern) and then reads the log.
     // source selects the baked table the replay reads: the sun hour-state table or

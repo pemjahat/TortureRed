@@ -111,6 +111,24 @@ uint BakedGIFlatten(uint3 c, uint3 dims)
     return (c.z * dims.y + c.y) * dims.x + c.x;
 }
 
+// "No offset buffer" sentinel. 0 is a legal descriptor index.
+#define BAKED_GI_OFFSET_NO_SRV 0xFFFFFFFFu
+
+// Lattice point plus the stored offset. The trilinear CELL stays on the
+// lattice; this is the world position rays, backface tests, and Chebyshev
+// distances use. A missing buffer (the sentinel) is the unoffset lattice.
+// The CPU keeps ||offset|| <= 0.45 * spacing (BakedGI::kProbeOffsetLimit).
+float3 BakedGIProbeWorldPos(uint flat, uint3 cell, float3 gridMin, float spacing, uint offsetSRVIdx)
+{
+    float3 p = gridMin + float3(cell) * spacing;
+    if (offsetSRVIdx != BAKED_GI_OFFSET_NO_SRV)
+    {
+        StructuredBuffer<float4> offsets = ResourceDescriptorHeap[offsetSRVIdx];
+        p += offsets[flat].xyz;
+    }
+    return p;
+}
+
 // ---------------------------------------------------------------------------
 // Ray-debug delta source. ONE value, three spellings: these two, the C++
 // BakedGI::RayDebugSource (BakedGI.h), and the uint BakedGIRayDebugParams::source
@@ -670,7 +688,8 @@ float3 SampleBakedGIProbeFrom(uint litSrvIndex, float3 worldPos, float3 N, float
         if (!visOn)
             continue; // A/B off: plain step-1 fetch — wBF/wFull stay 0 -> tier 0
 
-        float3 p       = gridMin + float3(base + off) * spacing;
+        float3 p       = BakedGIProbeWorldPos(flat, uint3(base + off), gridMin, spacing,
+                                             FrameCB.bakedGIProbeOffsetSRVIndex);
         float3 toProbe = p - xq;
         float  dist    = length(toProbe);
         if (dist < 1e-4f)
@@ -843,7 +862,9 @@ float2 BakedGICageContamination(float3 worldPos, float3 N)
         {
             wValid += w;
             // Sign test only — normalization cannot flip the sign.
-            float3 probePos = gridMin + float3(base + off) * FrameCB.bakedGISpacing;
+            float3 probePos = BakedGIProbeWorldPos(flat, uint3(base + off), gridMin,
+                                                    FrameCB.bakedGISpacing,
+                                                    FrameCB.bakedGIProbeOffsetSRVIndex);
             if (dot(N, probePos - worldPos) <= 0.0f)
                 wBack += w;
         }

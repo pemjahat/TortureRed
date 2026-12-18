@@ -186,6 +186,11 @@ ConstantBuffer<FrameConstants> FrameCB : register(b0);
 #define BAKED_GI_DEBUG_CAGE       9u
 #define BAKED_GI_DEBUG_PHOTON    10u
 #define BAKED_GI_DEBUG_CHEBYSHEV 11u
+// Placement cubes for every probe. A probe in the camera-region list is
+// orange. The list is sorted, so the test is a binary search. The sentinel
+// and a zero count both mean "nothing selected".
+#define BAKED_GI_DEBUG_ACTIVE    12u
+#define BAKED_GI_ACTIVE_NO_SRV   0xFFFFFFFFu
 
 // "No photon map" sentinel for bakedGIPhotonSRVIndex. One value with two
 // spellings: this is the shader's, and BakedGI::kPhotonNoSRV (BakedGI.h) is
@@ -270,7 +275,7 @@ static const uint kCornerTable[6] = { 0u, 1u, 2u, 1u, 3u, 2u };
 float3 BakedGIProbeCellPos(uint probe, uint3 dims, float3 gridMin, float spacing)
 {
     uint3 cell = uint3(probe % dims.x, (probe / dims.x) % dims.y, probe / (dims.x * dims.y));
-    return gridMin + float3(cell) * spacing;
+    return BakedGIProbeWorldPos(probe, cell, gridMin, spacing, FrameCB.bakedGIProbeOffsetSRVIndex);
 }
 
 // One vertex of a thin oriented box: local x/y span [-halfWidth, +halfWidth]
@@ -646,7 +651,8 @@ CageSample BuildCage(StructuredBuffer<float2> vis, float3 worldPos, float3 n,
         const float3 w3   = lerp(1.0f.xxx - f, f, float3(off));
         const float  w    = w3.x * w3.y * w3.z;
         const uint   flat = BakedGIFlatten(uint3(base + off), dims);
-        const float3 p    = gridMin + float3(base + off) * spacing;
+        const float3 p    = BakedGIProbeWorldPos(flat, uint3(base + off), gridMin, spacing,
+                                                 FrameCB.bakedGIProbeOffsetSRVIndex);
         const float3 toProbe = p - xq;
         const float  dist    = length(toProbe);
 
@@ -685,6 +691,34 @@ CageSample BuildCage(StructuredBuffer<float2> vis, float3 worldPos, float3 n,
     for (uint k2 = 0u; k2 < 8u; ++k2)
         c.share[k2] = c.full[k2] * inv;
     return c;
+}
+
+// True when `probe` is in the sorted active-region list. The SRV is declared
+// only after the sentinel and the count have both been checked: 0 is a legal
+// descriptor index.
+bool BakedGIActiveProbe(uint probe)
+{
+    if (FrameCB.bakedGIActiveProbeSRVIndex == BAKED_GI_ACTIVE_NO_SRV)
+        return false;
+    const uint n = FrameCB.bakedGIActiveProbeCount;
+    if (n == 0u)
+        return false;
+    StructuredBuffer<uint> list = ResourceDescriptorHeap[FrameCB.bakedGIActiveProbeSRVIndex];
+    uint lo = 0u;
+    uint hi = n;
+    [loop]
+    while (lo < hi)
+    {
+        const uint mid = (lo + hi) >> 1u;
+        const uint v = list[mid];
+        if (v == probe)
+            return true;
+        if (v < probe)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    return false;
 }
 
 VSOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
@@ -1352,8 +1386,9 @@ VSOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
         return o;
     }
 
-    // The only remaining per-probe view is Placement (1). The lit views draw
-    // their spheres above, in their own branch.
+    // Placement (1) and Active Region (12) share this cube. The lit views draw
+    // their spheres above, in their own branch. Active Region then repaints a
+    // probe orange when it is in the camera-region list.
     //
     // Classification A/B (meta bits, see BakedGI.hlsli): the DDGI criteria vs the
     // old 1cm test, so the criteria swap's flips are visible in place. BLUE is the
@@ -1369,8 +1404,15 @@ VSOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
         o.color = oldValid ? float4(0.2f, 0.4f, 1.0f, 1.0f)   // NEWLY BAD (old test kept it)
                            : float4(0.95f, 0.15f, 0.15f, 1.0f); // bad under both
 
+    float cube = spacing * 0.04f;
+    if (mode == BAKED_GI_DEBUG_ACTIVE && BakedGIActiveProbe(probe))
+    {
+        o.color = float4(1.0f, 0.45f, 0.05f, 1.0f);
+        cube = spacing * 0.07f;
+    }
+
     const float3 c = kCubeTris[vid % 36u];
-    const float3 world = probePos + c * (spacing * 0.04f);
+    const float3 world = probePos + c * cube;
     o.pos = mul(float4(world, 1.0f), FrameCB.viewProjUnjittered);
     return o;
 }

@@ -203,7 +203,8 @@ struct FrameConstants {
                                     // 4 unused, 5 lit sky source, 6 lit sun source,
                                     // 7 ray fan (one probe's gather rays),
                                     // 8 efb contribution (per-probe SH ball of R^k - R^0 for one bake term;
-                                    //   the term is the UI's "Iteration" 1..3 — see bakedGIEfbIterSRVIndex)
+                                    //   the term is the UI's "Iteration" 1..3 — see bakedGIEfbIterSRVIndex),
+                                    // 12 active region (placement cubes; orange = camera selection)
     // RETIRED and INERT (2026-11-06): the raw SH9 sky-visibility field is gone
     // — the fold's V term moved fetch-side (option A), and the V debug view
     // (bakedGIDebugView 3) retired with the field. Nothing reads this any more;
@@ -568,9 +569,19 @@ struct FrameConstants {
     // after the first CreateInternalResolutionResources; debug-only.
     //
     // Appended last on purpose: every earlier offset is unchanged. A uint
-    // after a uint, so no pad on either side. Measured on both sides: 1216,
-    // sizeof 1220.
+    // after a uint, so no pad on either side. Measured on both sides: 1216.
     uint  bakedGIDebugOverlaySRVIndex; // 1216: the debug overlay RT's SRV
+
+    // Per-probe relocation offset (float4 xyz). 0xFFFFFFFF means the fetch
+    // stays on the lattice. 0 is a legal descriptor, so it cannot mean "none".
+    // Appended last: 1220, sizeof 1224.
+    uint  bakedGIProbeOffsetSRVIndex;  // 1220: StructuredBuffer<float4>, or 0xFFFFFFFF
+
+    // Active-region debug view (bakedGIDebugView == 12). Sorted probe indices.
+    // 0xFFFFFFFF means the view is off. 0 is a legal descriptor. Count is the
+    // prefix the shader binary-searches. Appended: 1224 and 1228, sizeof 1232.
+    uint  bakedGIActiveProbeSRVIndex;
+    uint  bakedGIActiveProbeCount;
 };
 
 // Root constants (compute slot 12 / b2) for the BakedGI bake dispatches.
@@ -632,8 +643,12 @@ struct BakedGIBakeParams {
 
     // Progressive gather batch. Batch zero initializes the response. Later
     // batches update the linear running mean with weight 1 / (batchIndex + 1).
-    // APPENDED last: offset 76, sizeof 80 (20 dwords), below the 30-dword slot.
+    // APPENDED: offset 76.
     uint  batchIndex;
+
+    // SRV of the per-probe offset (float4 xyz). 0xFFFFFFFF = lattice only.
+    // APPENDED last: offset 80, sizeof 84 (21 dwords), below the 30-dword slot.
+    uint  probeOffsetSRVIdx;
 };
 
 // Root constants for the per-frame lit-probe update dispatch.
@@ -737,10 +752,11 @@ struct BakedGIRayDebugParams {
     // in the shaders and BakedGI::RayDebugSource (BakedGI.h) in C++.
     uint  source;
 
-    // 68 B = 17 dwords. Measured with dxc: seedDir 56, sunState 60, source 64,
-    // sizeof 68. The root-constant slot is sized by the 30-dword DDGIParams, so it
-    // still fits. There is no sky-bin field: a SKY dispatch takes the bin from the
-    // group index, which is why one dispatch can fill all 16 groups.
+    // SRV of the per-probe offset (float4 xyz). 0xFFFFFFFF = lattice only.
+    // The replay must trace from the same point the bake did.
+    // APPENDED last: offset 68, sizeof 72 (18 dwords). seedDir 56, sunState 60,
+    // source 64. The root-constant slot is sized by the 30-dword DDGIParams.
+    uint  probeOffsetSRVIdx;
 };
 
 // Root constants (compute slot 12 / b2) for the on-demand photon-map emit
@@ -791,10 +807,15 @@ struct BakedGIVisParams {
     // probe. The fetch-side sky ambient (option A) reads these bins through the
     // receiver's cage weights; the same 1024 visibility rays supply them, so it
     // costs no extra traversal. Measured on both sides: offset 40, sizeof 44
-    // (11 dwords), below the 30-dword DDGIParams that sizes root slot 12.
+    // (11 dwords before the offset index), below the 30-dword DDGIParams that
+    // sizes root slot 12.
     // (The raw SH9 sky-visibility field this struct once carried is retired —
     // 2026-11-06, with the fold's V term it served.)
     uint  skyVisBinsUAVIdx;
+
+    // SRV of the per-probe offset (float4 xyz). 0xFFFFFFFF = lattice only.
+    // APPENDED last: offset 44, sizeof 48 (12 dwords).
+    uint  probeOffsetSRVIdx;
 };
 
 // Root constants for the per-term response-ball fold (debug view 8). One

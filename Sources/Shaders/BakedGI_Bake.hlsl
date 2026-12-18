@@ -95,7 +95,8 @@ ConstantBuffer<BakedGIBakeParams>   BakeParams : register(b2);
 // and the basis are identical.
 float3 EvalResponseIndirect(StructuredBuffer<float4> resp, StructuredBuffer<float2> vis,
                             uint stride, uint idx,
-                            float3 worldPos, float3 n, uint3 dims, float3 gridMin, float spacing)
+                            float3 worldPos, float3 n, uint3 dims, float3 gridMin, float spacing,
+                            uint offsetSRVIdx)
 {
     // Slide the read point slightly along n (toward the probe hemisphere) so
     // the hit's own recorded surface does not sit exactly on the Chebyshev
@@ -127,7 +128,7 @@ float3 EvalResponseIndirect(StructuredBuffer<float4> resp, StructuredBuffer<floa
         float w = w3.x * w3.y * w3.z;
 
         uint flat = BakedGIFlatten(base + off, dims);
-        float3 p  = gridMin + float3(base + off) * spacing;
+        float3 p  = BakedGIProbeWorldPos(flat, uint3(base + off), gridMin, spacing, offsetSRVIdx);
 
         // No meta read here: invalid probes carry zeroed responses AND
         // near-geometry moments that Chebyshev self-rejects — and skipping
@@ -176,7 +177,8 @@ float3 EvalResponseIndirect(StructuredBuffer<float4> resp, StructuredBuffer<floa
 // function above: any cage or weight change must reach both.
 float EvalResponseIndirectMono(StructuredBuffer<float> resp, StructuredBuffer<float2> vis,
                                uint stride, uint idx,
-                               float3 worldPos, float3 n, uint3 dims, float3 gridMin, float spacing)
+                               float3 worldPos, float3 n, uint3 dims, float3 gridMin, float spacing,
+                               uint offsetSRVIdx)
 {
     float3 xq = worldPos + n * (0.1f * spacing);
 
@@ -195,7 +197,7 @@ float EvalResponseIndirectMono(StructuredBuffer<float> resp, StructuredBuffer<fl
         float w = w3.x * w3.y * w3.z;
 
         uint flat = BakedGIFlatten(base + off, dims);
-        float3 p  = gridMin + float3(base + off) * spacing;
+        float3 p  = BakedGIProbeWorldPos(flat, uint3(base + off), gridMin, spacing, offsetSRVIdx);
 
         float3 toProbe = p - xq;
         float  dist    = length(toProbe);
@@ -258,7 +260,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     uint3 cell = uint3(probe % dims.x, (probe / dims.x) % dims.y, probe / (dims.x * dims.y));
     float3 gridMin = float3(BakeParams.gridMinX, BakeParams.gridMinY, BakeParams.gridMinZ);
-    float3 probePos = gridMin + float3(cell) * BakeParams.spacing;
+    float3 probePos = BakedGIProbeWorldPos(probe, cell, gridMin, BakeParams.spacing, BakeParams.probeOffsetSRVIdx);
 
     // Record addressing: 16 bins for the binned transport, one record for each
     // sun hour state for the sun transport.
@@ -431,9 +433,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         if (BakeParams.iteration > 0u)
         {
             if (isSunPass)
-                EfbRGB = EvalResponseIndirect(responsePrevRGB, visMoments, kRespStride, kRespIdx, surf.worldPos, surf.normal, dims, gridMin, BakeParams.spacing);
+                EfbRGB = EvalResponseIndirect(responsePrevRGB, visMoments, kRespStride, kRespIdx, surf.worldPos, surf.normal, dims, gridMin, BakeParams.spacing, BakeParams.probeOffsetSRVIdx);
             else
-                EfbMono = EvalResponseIndirectMono(responsePrevMono, visMoments, kRespStride, kRespIdx, surf.worldPos, surf.normal, dims, gridMin, BakeParams.spacing);
+                EfbMono = EvalResponseIndirectMono(responsePrevMono, visMoments, kRespStride, kRespIdx, surf.worldPos, surf.normal, dims, gridMin, BakeParams.spacing, BakeParams.probeOffsetSRVIdx);
         }
 
         // Lambertian outgoing radiance under the delta light. The sky pass
