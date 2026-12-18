@@ -839,32 +839,20 @@ void BakedGI::LogBakeStats() const
         return;
     }
 
-    uint32_t ddgiValid = 0, oldValid = 0, newlyBad = 0, newlyValid = 0;
-    uint32_t deadBackface = 0, deadFar = 0;
+    uint32_t validCount = 0, deadBackface = 0;
     for (uint32_t i = 0; i < m_ProbeCount; ++i)
     {
         const uint32_t m = meta[i];
-        const bool v  = (m & 0x1u) != 0; // BAKED_GI_META_VALID (DDGI criteria)
-        const bool ov = (m & 0x2u) != 0; // BAKED_GI_META_OLD_VALID (1cm test)
-        ddgiValid += v ? 1u : 0u;
-        oldValid  += ov ? 1u : 0u;
-        newlyBad   += (!v && ov) ? 1u : 0u;
-        newlyValid += (v && !ov) ? 1u : 0u;
-        deadBackface += (m & 0x4u) ? 1u : 0u;
-        deadFar      += (m & 0x8u) ? 1u : 0u;
+        const bool v = (m & 0x1u) != 0; // BAKED_GI_META_VALID
+        validCount   += v ? 1u : 0u;
+        deadBackface += (m & 0x4u) ? 1u : 0u; // BAKED_GI_META_DEAD_BACKFACE
     }
     m_MetaReadback->Unmap(0, nullptr);
 
-    const float pctNew = 100.0f * (float)ddgiValid / (float)m_ProbeCount;
-    const float pctOld = 100.0f * (float)oldValid / (float)m_ProbeCount;
-    std::cout << "[BakedGI] Probe coverage (DDGI criteria): " << ddgiValid << "/" << m_ProbeCount
-              << " valid (" << pctNew << "%) — dead: " << deadBackface
-              << " by >= 25% backfaces, " << deadFar << " by > 3x spacing far rule" << std::endl;
-    std::cout << "[BakedGI] Old 1cm test for comparison:      " << oldValid << "/" << m_ProbeCount
-              << " valid (" << pctOld << "%)" << std::endl;
-    std::cout << "[BakedGI] Criteria swap flips: " << newlyBad
-              << " valid -> BAD (blue in placement view), " << newlyValid
-              << " bad -> valid (yellow)" << std::endl;
+    const float pct = 100.0f * (float)validCount / (float)m_ProbeCount;
+    std::cout << "[BakedGI] Probe coverage: " << validCount << "/" << m_ProbeCount
+              << " valid (" << pct << "%) — " << deadBackface
+              << " dead by >= 25% backfaces" << std::endl;
 }
 
 // -----------------------------------------------------------------------------

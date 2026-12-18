@@ -2583,11 +2583,9 @@ void Application::RenderImGui()
                 }
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Post-composite overlay, depth-tested against the GBuffer.\n"
-                                      "Placement: cube per cell — classification A/B.\n"
-                                      "Green = valid under both criteria. Red = bad under both.\n"
-                                      "BLUE = newly bad: the old 1cm test said valid, DDGI's rule\n"
-                                      "(>= 25% backfaces among 32 stable rays) kills it.\n"
-                                      "Yellow = newly valid (old test killed it, DDGI keeps it).\n"
+                                      "Placement: cube per cell.\n"
+                                      "Green = valid (fewer than 25% of 32 stable rays hit a backface).\n"
+                                      "Red = dead backface.\n"
                                       "Active Region: the same cubes. Orange (slightly larger) marks the probes\n"
                                       "inside the radius around the camera. The rest keep the Placement colours.\n"
                                       "Frustum also requires the camera frustum expanded by 1.5 spacings.\n"

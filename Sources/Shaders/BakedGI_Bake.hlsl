@@ -296,12 +296,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
     const uint slotF = (probe * kRespStride + kRespIdx) * BAKED_GI_RESPONSE_F;
 
     // --- Validity: classified by the visibility pass (dispatched BEFORE the
-    // transport iterations — its UAV barrier orders the write). DDGI
-    // criteria: >= 25% backfaces among 32 stable fibonacci rays = dead; no
-    // relocation (bad probes stay put — the experiment measures the criteria
-    // swap alone). The 1cm existential test runs alongside as a diagnostic
-    // bit. Dead probes get zeroed responses; all direction
-    // threads read the same verdict, so no thread races on it. ---
+    // transport iterations — its UAV barrier orders the write). A probe dies
+    // when >= 25% of its 32 stable fibonacci rays hit a backface. Dead probes
+    // get zeroed responses; all direction threads read the same verdict, so
+    // no thread races on it. ---
     const bool valid = (meta[probe] & BAKED_GI_META_VALID) != 0u;
 
     if (!valid)

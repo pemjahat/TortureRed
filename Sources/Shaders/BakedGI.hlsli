@@ -196,14 +196,15 @@ float BakedGIRayRecShadowStatus(float rec6w)
 // Probe meta (validity) bit layout — written once per bake by the
 // classification stage in BakedGI_Visibility.hlsl, read by the transport bake,
 // the runtime fetch, the update pass, and the debug views.
-//   bit 0: VALID under the DDGI classification — THE live bit every consumer
-//          gates on (kept at bit 0 so existing `meta & 1` checks are unchanged)
-//   bit 1: valid under the OLD 1cm existential test (diagnostic only — lets
-//          the placement view and bake stats show the flip between criteria)
-//   bit 2: dead by DDGI rule 1 — >= 25% of the 32 stable rays hit backfaces
-//   bit 3: dead by DDGI rule 2 — nearest frontface beyond 3x spacing
-//          (unreachable while depths clamp at 2x spacing — DDGI's own code
-//          neuters this rule identically; kept for fidelity)
+//   bit 0: VALID — fewer than 25% of the 32 stable rays hit a backface.
+//          THE live bit every consumer gates on (kept at bit 0 so existing
+//          `meta & 1` checks are unchanged).
+//   bit 1: unused. Was the old 1 cm test. Not written.
+//   bit 2: DEAD_BACKFACE — >= 25% of the 32 stable rays hit backfaces.
+//          The complement of VALID. A dead probe's response is zero.
+//   bit 3: unused. Was the "> 3x spacing" far rule. Frontface distance is
+//          clamped at 2x spacing, so that comparison never saw a real
+//          frontface, and an all-backface probe is already DEAD_BACKFACE.
 //   bit 4: FILLED by bake-time donor dilation — RETIRED: no writer sets this
 //          bit since the dilation pass was removed (2026-11-06, dead probes'
 //          cells rarely enter a receiver's trilinear cage, so the donor-filled
@@ -211,9 +212,7 @@ float BakedGIRayRecShadowStatus(float rec6w)
 //          numbering and every existing comment stay stable.
 // ---------------------------------------------------------------------------
 #define BAKED_GI_META_VALID         0x1u
-#define BAKED_GI_META_OLD_VALID     0x2u
 #define BAKED_GI_META_DEAD_BACKFACE 0x4u
-#define BAKED_GI_META_DEAD_FAR      0x8u
 #define BAKED_GI_META_FILLED        0x10u // RETIRED: no writer since the dilation removal
 
 // Bake and debug consumers use this helper: data exists when the probe is

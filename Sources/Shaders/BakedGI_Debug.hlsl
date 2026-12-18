@@ -3,10 +3,8 @@
 //
 // The views (FrameConstants::bakedGIDebugView). Indexes 3 and 4 draw nothing,
 // so the other indices do not shift:
-//   1 Placement      — cube per grid cell, classification A/B: green = valid
-//                      under both criteria, red = bad under both, BLUE =
-//                      newly bad (the 1cm test says valid, DDGI's >= 25%
-//                      backface rule kills it), yellow = newly valid.
+//   1 Placement      — cube per grid cell. Green = VALID (fewer than 25% of
+//                      the 32 stable rays hit a backface). Red = DEAD_BACKFACE.
 //   2 Lit Irradiance — billboard SH ball per valid probe: each sphere point
 //                      evaluates the probe's lit SH9 coefficients at its own
 //                      normal, showing the directional structure of e(p);
@@ -1390,19 +1388,9 @@ VSOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
     // their spheres above, in their own branch. Active Region then repaints a
     // probe orange when it is in the camera-region list.
     //
-    // Classification A/B (meta bits, see BakedGI.hlsli): the DDGI criteria vs the
-    // old 1cm test, so the criteria swap's flips are visible in place. BLUE is the
-    // experiment's headline — probes the old test called valid that DDGI's
-    // classification kills.
-    const uint  m         = metaWord;
-    const bool  ddgiValid = (m & BAKED_GI_META_VALID)     != 0u;
-    const bool  oldValid  = (m & BAKED_GI_META_OLD_VALID) != 0u;
-    if (ddgiValid)
-        o.color = oldValid ? float4(0.1f, 0.9f, 0.2f, 1.0f)   // valid under both
-                           : float4(0.9f, 0.9f, 0.2f, 1.0f);  // newly valid (old test killed it)
-    else
-        o.color = oldValid ? float4(0.2f, 0.4f, 1.0f, 1.0f)   // NEWLY BAD (old test kept it)
-                           : float4(0.95f, 0.15f, 0.15f, 1.0f); // bad under both
+    // Green = VALID. Red = DEAD_BACKFACE (the complement). See BakedGI.hlsli.
+    o.color = valid ? float4(0.1f, 0.9f, 0.2f, 1.0f)
+                    : float4(0.95f, 0.15f, 0.15f, 1.0f);
 
     float cube = spacing * 0.04f;
     if (mode == BAKED_GI_DEBUG_ACTIVE && BakedGIActiveProbe(probe))
