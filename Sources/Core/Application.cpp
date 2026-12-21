@@ -192,9 +192,10 @@ void Application::Initialize()
     m_FrameConstants.bakedGIPhotonSunState = 0;
     m_FrameConstants.bakedGIPhotonFluxScale = 1.0f;
     // Fetch-side sky ambient (option A): the sentinels until a bake fills the
-    // bins and a fold writes the matrix — the fetch is bounce-only until then.
+    // bins and a sky bake writes the matrix — the fetch is bounce-only until then.
     m_FrameConstants.bakedGIVisBinsSRVIndex = BakedGI::kSkyVisBinsNoSRV;
-    m_FrameConstants.bakedGIAmbientMatrixSRVIndex = BakedGI::kSkyAmbientMatrixNoSRV;
+    m_FrameConstants.bakedGIAmbientMatrixSRVIndex = Sky::kMatrixNoSRV;
+    m_FrameConstants.skyMatrixUAVIdx = 0;
     // RETIRED and INERT: the ambient-mode flag. The ambient is unconditional
     // now (2026-11-06); nothing reads the field. Published once, 0, forever.
     m_FrameConstants.bakedGIAmbientSky = 0;
@@ -446,6 +447,26 @@ void Application::ProcessEvents()
     );
 }
 
+namespace {
+
+BakedGI::ProbeRegionQuery MakeProbeRegionQuery(const Camera& camera, float radius, bool useFrustum, float spacing)
+{
+    BakedGI::ProbeRegionQuery region = {};
+    region.center = camera.GetPosition();
+    region.radius = radius;
+    region.useFrustum = useFrustum;
+    DirectX::XMStoreFloat4x4(&region.view, camera.GetViewMatrix());
+    DirectX::XMFLOAT4X4 activeProj;
+    DirectX::XMStoreFloat4x4(&activeProj, camera.GetProjMatrix());
+    region.tanHalfFovX = (activeProj._11 != 0.0f) ? (1.0f / activeProj._11) : 0.0f;
+    region.tanHalfFovY = (activeProj._22 != 0.0f) ? (1.0f / activeProj._22) : 0.0f;
+    region.nearZ = activeProj._43;
+    region.frustumMargin = BakedGI::kActiveFrustumMarginSpacings * spacing;
+    return region;
+}
+
+} // namespace
+
 void Application::Update(float deltaTime)
 {
     // Update camera (handles W, S, A, D movement)
@@ -609,6 +630,7 @@ void Application::Update(float deltaTime)
     // Sky system : bindless indices for cubemap + SH9 buffer.
     m_FrameConstants.skyCubemapIndex  = m_Renderer.GetSkyCubemapSRVIndex();
     m_FrameConstants.skySH9BufferIndex = m_Renderer.GetSkySH9BufferSRVIndex();
+    m_FrameConstants.skyMatrixUAVIdx = m_Renderer.GetSkyMatrixUAVIndex();
     m_FrameConstants.skyTurbidity     = 3.0f;
     m_FrameConstants.skyGroundAlbedo  = 0.3f;
 
@@ -625,18 +647,8 @@ void Application::Update(float deltaTime)
             ? gi.GetProbeOffsetSRVIndex() : BakedGI::kProbeOffsetNoSRV;
         if (m_BakedGIDebugView == 12 && gi.IsValid())
         {
-            BakedGI::ProbeRegionQuery region = {};
-            region.center = m_Camera.GetPosition();
-            region.radius = m_BakedGIActiveRadius;
-            region.useFrustum = m_BakedGIActiveFrustum;
-            DirectX::XMStoreFloat4x4(&region.view, m_Camera.GetViewMatrix());
-            DirectX::XMFLOAT4X4 activeProj;
-            DirectX::XMStoreFloat4x4(&activeProj, m_Camera.GetProjMatrix());
-            region.tanHalfFovX = (activeProj._11 != 0.0f) ? (1.0f / activeProj._11) : 0.0f;
-            region.tanHalfFovY = (activeProj._22 != 0.0f) ? (1.0f / activeProj._22) : 0.0f;
-            region.nearZ = activeProj._43;
-            region.frustumMargin = BakedGI::kActiveFrustumMarginSpacings * gi.GetSpacing();
-            gi.SelectProbesInRegion(region);
+            gi.SelectProbesInRegion(MakeProbeRegionQuery(
+                m_Camera, m_BakedGIActiveRadius, m_BakedGIActiveFrustum, gi.GetSpacing()));
             m_FrameConstants.bakedGIActiveProbeSRVIndex = gi.GetActiveProbeSRVIndex();
             m_FrameConstants.bakedGIActiveProbeCount = gi.GetActiveProbeCount();
         }
@@ -658,11 +670,11 @@ void Application::Update(float deltaTime)
         m_FrameConstants.bakedGIPhotonSunState  = gi.HasPhotonMap() ? gi.GetPhotonSunState() : 0u;
         m_FrameConstants.bakedGIPhotonFluxScale = gi.HasPhotonMap() ? gi.GetPhotonFluxScale() : 1.0f;
         // Fetch-side sky ambient (option A), always on. The getters
-        // self-sentinel: no bin data publishes kSkyVisBinsNoSRV, no fold yet
-        // publishes the matrix sentinel — and the fetch gates on the two
+        // self-sentinel: no bin data publishes kSkyVisBinsNoSRV, no sky bake
+        // yet publishes the matrix sentinel — and the fetch gates on the two
         // sentinels alone, so it never reads a stale or absent buffer.
         m_FrameConstants.bakedGIVisBinsSRVIndex       = gi.GetSkyVisBinsSRVIndex();
-        m_FrameConstants.bakedGIAmbientMatrixSRVIndex = gi.GetSkyAmbientMatrixSRVIndex();
+        m_FrameConstants.bakedGIAmbientMatrixSRVIndex = m_Renderer.GetSkyMatrixSRVIndex();
         // FILLED runtime eligibility is retired with the dilation feature: no
         // bake stage sets the FILLED meta bit any more, so the flag is inert.
         // The FIELD stays: FrameConstants is append-only by house discipline.
@@ -974,12 +986,38 @@ void Application::Render()
         {
             m_ProbeFoldWanted = true;
             m_ProbeFoldHour   = -1.0f; // no hour has been folded against these tables
+            m_ProbeFoldSingleIndex = BakedGI::kSingleProbeNone;
         }
         // The bake replaced the per-term capture, so the SRV indices the "Efb
         // Contribution" view reads changed. Update published the PRE-bake ones,
         // and Render uploads the constants again after these pending blocks, so
         // refresh them here or that upload would carry the sentinel for one frame.
         FillEfbBallConstants();
+    }
+
+    // Rebake one probe. Same synced-list pattern as the full bake, and it
+    // runs after a pending full bake so a same-frame rebuild finishes first.
+    // Every other probe is left unchanged.
+    if (m_PendingPartialGIBake)
+    {
+        m_PendingPartialGIBake = false;
+        BakedGI& gi = m_Renderer.GetBakedGI();
+        if (gi.IsValid())
+        {
+            const uint32_t probeIndex = (uint32_t)std::max(0, m_RebakeProbeIndex);
+            if (probeIndex >= gi.GetProbeCount())
+            {
+                std::cout << "[BakedGI] Partial bake skipped: probe " << probeIndex
+                          << " is outside the grid" << std::endl;
+            }
+            else if (m_Renderer.RebakeSingleGIProbe(&m_Model, probeIndex))
+            {
+                // Trigger: one probe's tables moved. Keep the folded hour so
+                // the fold stays partial unless the hour also moved.
+                m_ProbeFoldWanted = true;
+                m_ProbeFoldSingleIndex = probeIndex;
+            }
+        }
     }
 
     // Photon-map emit — same synced-list pattern, debug only. The transport
@@ -1113,10 +1151,14 @@ void Application::Render()
 
     // Fold triggers (main thread, UI-owned state — see the comment above).
     if (m_GIHour != m_ProbeFoldHour)
+    {
         m_ProbeFoldWanted = true; // trigger 1: the hour moved
+        m_ProbeFoldSingleIndex = BakedGI::kSingleProbeNone;
+    }
     const bool mtFoldRuns = m_ProbeFoldWanted && m_FrameConstants.bakedGIMode != 0
                             && m_FrameConstants.bakedGIValid != 0
                             && !m_Scene.GetLights().empty();
+    const uint32_t mtFoldProbe = m_ProbeFoldSingleIndex;
     m_MTWorkerSubmitted = false;
 
     if (mtRecording)
@@ -1141,7 +1183,7 @@ void Application::Render()
         {
             m_Renderer.MarkWorkerSlotUsed(Renderer::kWorkerSky);
             MICROPROFILE_SCOPEI("MTRecord", "Sky_Submit", MP_CYAN);
-            TaskScheduler::Get().Submit([this, haveLights, sunCopy, frameCopy, hour, mtFoldRuns]()
+            TaskScheduler::Get().Submit([this, haveLights, sunCopy, frameCopy, hour, mtFoldRuns, mtFoldProbe]()
             {
                 MICROPROFILE_SCOPEI("MTRecord", "Sky_Record", MP_CYAN);
                 constexpr uint32_t slot = Renderer::kWorkerSky;
@@ -1152,7 +1194,7 @@ void Application::Render()
                     if (haveLights)
                         m_Renderer.ExecuteSkyOn(list, frameCopy, sunCopy);
                     if (mtFoldRuns)
-                        m_Renderer.DispatchBakedGIUpdateOn(list, frameCopy, sunCopy, hour);
+                        m_Renderer.DispatchBakedGIUpdateOn(list, frameCopy, sunCopy, hour, mtFoldProbe);
                 }
                 m_Renderer.EndWorkerRecording(slot);
             });
@@ -1218,15 +1260,20 @@ void Application::Render()
         // is the same command list. Running the fold inside BakeGIProbes
         // instead would read the previous frame's sky.
         if (m_GIHour != m_ProbeFoldHour)
+        {
             m_ProbeFoldWanted = true; // trigger 1: the hour moved
+            m_ProbeFoldSingleIndex = BakedGI::kSingleProbeNone;
+        }
 
         if (m_ProbeFoldWanted && m_FrameConstants.bakedGIMode != 0
             && m_FrameConstants.bakedGIValid != 0 && !m_Scene.GetLights().empty())
         {
             GPU_MARKER(cmdList, L"BakedGI Update");
-            m_Renderer.DispatchBakedGIUpdate(m_FrameConstants, m_Scene.GetLights()[0], m_GIHour);
+            m_Renderer.DispatchBakedGIUpdate(m_FrameConstants, m_Scene.GetLights()[0], m_GIHour,
+                                             m_ProbeFoldSingleIndex);
             m_ProbeFoldWanted = false;
             m_ProbeFoldHour   = m_GIHour; // what the resident lit table was folded for
+            m_ProbeFoldSingleIndex = BakedGI::kSingleProbeNone;
         }
 
         // DDGI — trace the probe rays and resolve the two atlases. It runs after
@@ -1728,6 +1775,7 @@ void Application::Render()
         {
             m_ProbeFoldWanted = false;
             m_ProbeFoldHour   = m_GIHour; // what the resident lit table was folded for
+            m_ProbeFoldSingleIndex = BakedGI::kSingleProbeNone;
         }
     }
 
@@ -2121,6 +2169,7 @@ void Application::RenderImGui()
             // baked probe field at all. One redundant fold on a UI action is
             // cheaper than a stale one, and under-triggering is silent.
             m_ProbeFoldWanted = true;
+            m_ProbeFoldSingleIndex = BakedGI::kSingleProbeNone;
         }
     }
     else
@@ -2179,6 +2228,7 @@ void Application::RenderImGui()
                 // comment above records the fault this prevents.
                 m_ProbeFoldWanted = true;
                 m_ProbeFoldHour   = -1.0f;
+                m_ProbeFoldSingleIndex = BakedGI::kSingleProbeNone;
 
                 if (ProbeMethodActive())
                 {
@@ -2267,6 +2317,34 @@ void Application::RenderImGui()
                     ImGui::SetTooltip("Re-bake the transport tables. Voids the photon map: its deposit\n"
                                       "grid keys on the probe grid, so press \"Bake Photon Map\" again\n"
                                       "after a rebuild.");
+
+                ImGui::SetNextItemWidth(180.f);
+                ImGui::SliderFloat("Active Radius (m)", &m_BakedGIActiveRadius, 0.5f, 20.0f, "%.2f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Sphere around the camera. Active Region paints these probes orange.\n"
+                                      "The list caps at 4096 probes and keeps the closest ones.");
+                ImGui::Checkbox("Frustum", &m_BakedGIActiveFrustum);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Also require the camera frustum, expanded by 1.5 probe spacings.\n"
+                                      "The radius test still applies.");
+                ImGui::InputInt("Rebake Probe Index", &m_RebakeProbeIndex);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Probe index for \"Rebake Probe\".\n"
+                                      "Index = x + y*dimX + z*dimX*dimY.\n"
+                                      "Read nearby indices from Active Region or \"Probes Near Camera\".");
+                {
+                    const bool canPartial = m_Renderer.GetBakedGI().IsValid();
+                    if (!canPartial)
+                        ImGui::BeginDisabled();
+                    if (ImGui::Button("Rebake Probe"))
+                        m_PendingPartialGIBake = true;
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                        ImGui::SetTooltip("Rebake visibility, sky, and every sun hour for one probe.\n"
+                                          "Every other probe is left unchanged.\n"
+                                          "Needs a completed full bake.");
+                    if (!canPartial)
+                        ImGui::EndDisabled();
+                }
 
                 // --- Photon map: first-bounce sun deposits (debug-first) ---
                 // The transport bake reads nothing from this map. It exists so
@@ -2638,19 +2716,11 @@ void Application::RenderImGui()
 
                 if (m_BakedGIDebugView == 12)
                 {
-                    ImGui::SetNextItemWidth(180.f);
-                    ImGui::SliderFloat("Active Radius (m)", &m_BakedGIActiveRadius, 0.5f, 20.0f, "%.2f");
-                    if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("Sphere around the camera. A probe is orange when its\n"
-                                          "offset world position is inside this radius.\n"
-                                          "The list caps at 4096 probes and keeps the closest ones.");
-                    ImGui::Checkbox("Frustum", &m_BakedGIActiveFrustum);
-                    if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("Also require the camera frustum, expanded by 1.5 probe\n"
-                                          "spacings, so a visible pixel's 8-corner cage stays in the set.\n"
-                                          "The radius test still applies.");
                     const BakedGI& regionGI = m_Renderer.GetBakedGI();
-                    ImGui::Text("%u probes in the active list", regionGI.GetActiveProbeCount());
+                    ImGui::Text("%u probes in the active list (orange)", regionGI.GetActiveProbeCount());
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("The radius and the Frustum checkbox sit above, next to\n"
+                                          "\"Rebake Probe\".");
                 }
 
                 if (m_BakedGIDebugView == 11)

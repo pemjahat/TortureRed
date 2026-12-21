@@ -198,12 +198,29 @@ public:
                     D3D12_GPU_VIRTUAL_ADDRESS verticesAddress,
                     float spacing, bool preserveOffsets = false);
 
+    // Rebake one probe. Every other probe is left unchanged. Starts the
+    // 3-iteration ping-pong in the buffer that already holds the converged
+    // term, so that buffer holds the converged term again when the call returns.
+    // Requires a completed bake and probeIndex < probe count.
+    bool RecordPartialRebake(ID3D12GraphicsCommandList* cmdList,
+                             ID3D12RootSignature* rootSignature,
+                             D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                             D3D12_GPU_VIRTUAL_ADDRESS tlasAddress,
+                             D3D12_GPU_VIRTUAL_ADDRESS materialsAddress,
+                             D3D12_GPU_VIRTUAL_ADDRESS drawNodesAddress,
+                             D3D12_GPU_VIRTUAL_ADDRESS indicesAddress,
+                             D3D12_GPU_VIRTUAL_ADDRESS verticesAddress,
+                             uint32_t probeIndex);
+
     // Per-frame: fold the live sun/sky state into the lit-probe buffer.
     // hour selects the two baked sun states that bracket it. The sky term reads
     // the 16-record quadrature table and does not depend on the hour.
+    // singleProbeIndex kSingleProbeNone folds the whole grid. Any other value
+    // folds that one probe and leaves every other lit record unchanged.
     void RecordUpdate(ID3D12GraphicsCommandList* cmdList, ID3D12RootSignature* rootSignature,
                       D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
-                      const DirectX::XMFLOAT3& sunIrradiance, float hour);
+                      const DirectX::XMFLOAT3& sunIrradiance, float hour,
+                      uint32_t singleProbeIndex = 0xFFFFFFFFu);
 
     bool              IsValid() const { return m_Valid; }
     float             GetSpacing() const { return m_Spacing; }
@@ -222,9 +239,10 @@ public:
     // DDGI's half-spacing sphere so two neighbors cannot cross.
     static constexpr float    kProbeOffsetLimit = 0.45f;
     static constexpr uint32_t kProbeOffsetNoSRV = 0xFFFFFFFFu;
+    static constexpr uint32_t kSingleProbeNone  = 0xFFFFFFFFu;
 
-    // Camera-region selection. The list is the set a later partial rebake
-    // will update. This step only builds it and the debug view reads it.
+    // Camera-region selection. The list is for discovery and the Active Region
+    // view. A rebake names one probe index and does not read this list.
     // kActiveFrustumMarginSpacings expands the optional frustum so a visible
     // pixel's 8-corner cage stays inside the set. The radius test still applies.
     static constexpr uint32_t kMaxActiveProbes = 4096u;
@@ -285,8 +303,8 @@ public:
     // receivers and the fetch cannot gate what is already folded in. Instead:
     //   - the visibility bake stores the OPEN FRACTION of each of the 16 fold
     //     bins (about 32 of the 1024 rays per bin; zero extra rays);
-    //   - the fold writes a probe-independent ambient matrix
-    //     M[i][lm] = (2pi/16) x L_sky(W_i) x A_l x Y_lm(W_i) once per dispatch;
+    //   - the sky pass writes a probe-independent ambient matrix
+    //     M[i][lm] = (2pi/16) x L_sky(W_i) x A_l x Y_lm(W_i) when the sky rebakes;
     //   - the FETCH blends the cage members' bins with the SAME trilinear x
     //     backface x Chebyshev weights that gate the bounce, then folds the
     //     blend through M. A walled-off member now contributes neither its
@@ -320,14 +338,6 @@ public:
     uint32_t          GetSkyVisBinsSRVIndex() const
     {
         return m_SkyVisBinsValid ? (uint32_t)m_SkyVisBins.srvIndex : kSkyVisBinsNoSRV;
-    }
-    // The SRV index of the ambient matrix, or the sentinel until the first
-    // fold of this process wrote it (the matrix is probe independent and
-    // outlives re-bakes; its content is a pure function of the sky).
-    uint32_t          GetSkyAmbientMatrixSRVIndex() const
-    {
-        return m_SkyMatrixWritten ? (uint32_t)m_SkyAmbientMatrix.srvIndex
-                                  : kSkyAmbientMatrixNoSRV;
     }
     // Bytes the bin buffer costs for the current grid. 0 before a bake.
     uint64_t          GetSkyVisBinsBytes() const
@@ -931,12 +941,6 @@ private:
     // once lived here is retired — 2026-11-06.)
     GPUBuffer m_SkyVisBins;
     bool      m_SkyVisBinsValid = false;
-    // The probe-independent ambient matrix, 16x9 float4, written once per fold
-    // dispatch by thread 0 and read by the runtime fetch. Fixed size, created
-    // once with the pipelines, and its content outlives re-bakes (a pure
-    // function of the sky), so there is no per-bake lifecycle.
-    GPUBuffer m_SkyAmbientMatrix;
-    bool      m_SkyMatrixWritten = false;
     // (The ambient-mode SELECTION that lived here is gone — 2026-11-06: the
     // ambient is unconditional, gated by data presence alone.)
 

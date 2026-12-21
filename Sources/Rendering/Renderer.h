@@ -100,6 +100,8 @@ public:
     // BakedGI::SunDirectionAtHourCPU, not from a caller argument: the sun is the
     // hour, so a live direction must not reach the bake.
     bool BakeGIProbes(class Model* model, float spacing, bool preserveOffsets = false);
+    // Rebake one probe on a synced GPU. Every other probe is left unchanged.
+    bool RebakeSingleGIProbe(class Model* model, uint32_t probeIndex);
     // Copies a dirty probe-offset shadow onto the GPU. No-op when nothing changed.
     void UploadBakedGIProbeOffsets();
     // Copies a dirty active-probe index list onto the GPU. No-op when nothing changed.
@@ -122,13 +124,16 @@ public:
     bool PhotonBakeGI(class Model* model, uint32_t sunState, uint32_t raysPerAxis);
 
     // The sun column is the two-record hour blend. There is no other mode.
+    // singleProbeIndex kSingleProbeNone folds the whole grid.
     void DispatchBakedGIUpdate(const FrameConstants& frame, const LightConstants& sun,
-                               float giHour);
+                               float giHour,
+                               uint32_t singleProbeIndex = BakedGI::kSingleProbeNone);
     // The same recording on the WORKER command list (the multithreaded
     // recording research): list == nullptr records on the main list, which
     // keeps the single-threaded path byte-identical.
     void DispatchBakedGIUpdateOn(ID3D12GraphicsCommandList* list, const FrameConstants& frame,
-                                 const LightConstants& sun, float giHour);
+                                 const LightConstants& sun, float giHour,
+                                 uint32_t singleProbeIndex = BakedGI::kSingleProbeNone);
     void DrawBakedGIProbeDebug(const FrameConstants& frame, uint32_t outputWidth, uint32_t outputHeight);
     BakedGI& GetBakedGI() { return m_BakedGI; }
 
@@ -171,6 +176,8 @@ public:
     void ComputeSunIrradiance(const LightConstants& sunLight);
     uint32_t GetSkyCubemapSRVIndex()  const { return m_Sky.GetSkyCubemapSRVIndex(); }
     uint32_t GetSkySH9BufferSRVIndex() const { return m_Sky.GetSkySH9BufferSRVIndex(); }
+    uint32_t GetSkyMatrixSRVIndex() const { return m_Sky.GetSkyMatrixSRVIndex(); }
+    uint32_t GetSkyMatrixUAVIndex() const { return m_Sky.GetSkyMatrixUAVIndex(); }
     DirectX::XMFLOAT3 GetSunIrradiance() const { return m_Sky.GetSunIrradiance(); }
 
     // TAA / Temporal Super-Resolution

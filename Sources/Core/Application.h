@@ -81,6 +81,8 @@ private:
     bool m_CullStatsOverlay        = false;  // Meshlet culling stats on-screen table
     float m_BakedGISpacing      = 1.0f;  // BakedGI probe grid spacing (m) — used at the next rebuild
     bool  m_PendingGIProbeBake  = false; // BakedGI bake request (auto-set after scene load / Rebuild button)
+    bool  m_PendingPartialGIBake = false; // Rebake one probe index
+    int   m_RebakeProbeIndex     = 0;     // Probe index for "Rebake Probe"
     // Multithreaded-rendering RESEARCH switch: record the sky/fold/DDGI chunk
     // on a worker command list in parallel with the main thread's frame
     // recording (Application::Render, the "ChunkB" block). Off by default —
@@ -221,15 +223,18 @@ private:
     // each probe, which is 17.28 GB/s at 100,000 probes and 60 Hz, so running it
     // on a clean frame is pure waste.
     //
-    // TRUE at construction, so the first frame folds unconditionally. The four
+    // TRUE at construction, so the first frame folds unconditionally. The
     // triggers live where the change happens, not here: the hour compare in
-    // Application::Render, a completed bake, a method change, and the light
-    // editor's own `changed` flag.
+    // Application::Render, a completed bake, a single-probe rebake, a method
+    // change, and the light editor's own `changed` flag.
     bool  m_ProbeFoldWanted = true;
     // The hour the resident lit table was folded for. -1 is outside 0..24, so the
     // first frame always differs and always folds; it is also the value set after
     // a bake or a method change, for the same reason.
     float m_ProbeFoldHour   = -1.0f;
+    // One probe to fold after a single-probe rebake. kSingleProbeNone folds
+    // the whole grid. Hour, sun, full bake, and method change clear this.
+    uint32_t m_ProbeFoldSingleIndex = BakedGI::kSingleProbeNone;
 
     // (The ONE-definition helpers HasSunLight/SunToDirNow that lived here are
     // retired — 2026-11-10, when the ray-debug readout's compact form dropped

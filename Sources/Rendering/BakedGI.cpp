@@ -27,11 +27,12 @@
 //
 // Measured 2026-10-29, after the dead-slot cleanup.
 //   BakedGIUpdateParams  (BakedGI_Update.hlsl): 0, 12, 16, 32, 60, 64
-//     and, after the option-A fold-V removal: skyMatrixUAVIdx 68, Size 72.
+//     and, after the sky-pass matrix move: singleProbeIndex 68, Size 72.
 //   BakedGIVisParams     (BakedGI_Visibility.hlsl): skyVisBinsUAVIdx 40,
-//                            probeOffsetSRVIdx 44, Size 48
+//                            probeOffsetSRVIdx 44, singleProbeIndex 48, Size 52
 //   BakedGIBakeParams    (BakedGI_Bake.hlsl):   seedDir 68, sunState 72,
-//                            batchIndex 76, probeOffsetSRVIdx 80, Size 84
+//                            batchIndex 76, probeOffsetSRVIdx 80,
+//                            singleProbeIndex 84, Size 88
 //   BakedGIRayDebugParams (BakedGI_RayDebug.hlsl): seedDir 56, sunState 60,
 //                            source 64, probeOffsetSRVIdx 68, Size 72
 // Every field in these blocks is a 4-byte scalar, so these are plain cumulative
@@ -43,10 +44,10 @@ static_assert(offsetof(BakedGIUpdateParams, responseSRVIdx)    == 16, "update pa
 static_assert(offsetof(BakedGIUpdateParams, litSunUAVIdx)      == 32, "update params: lit sun UAV moved");
 static_assert(offsetof(BakedGIUpdateParams, dimZ)              == 60, "update params: dimZ moved");
 static_assert(offsetof(BakedGIUpdateParams, sunResponseSRVIdx) == 64, "update params: sun response SRV moved");
-// Option A: the fold-V fields are gone; the ambient matrix UAV is appended in
-// their place. Measured with dxc on both sides.
-static_assert(offsetof(BakedGIUpdateParams, skyMatrixUAVIdx)   == 68, "update params: ambient matrix UAV moved");
+// The sky pass owns the ambient matrix. The fold only names the probe.
+static_assert(offsetof(BakedGIUpdateParams, singleProbeIndex)  == 68, "update params: single probe index moved");
 static_assert(sizeof(BakedGIUpdateParams)                      == 72, "update params: size changed");
+static_assert(sizeof(BakedGIUpdateParams) <= sizeof(DDGIParams), "update params exceed root slot 12");
 
 // BakedGIVisParams: offsets measured with `dxc -Fc` too. skyVisBinsUAVIdx 40,
 // sizeof 44. The shared root slot 12 is sized by the 30-dword DDGIParams, so
@@ -54,14 +55,18 @@ static_assert(sizeof(BakedGIUpdateParams)                      == 72, "update pa
 static_assert(offsetof(BakedGIVisParams, metaUAVIdx)           == 36, "vis params: meta UAV moved");
 static_assert(offsetof(BakedGIVisParams, skyVisBinsUAVIdx)     == 40, "vis params: sky-vis bins UAV moved");
 static_assert(offsetof(BakedGIVisParams, probeOffsetSRVIdx)    == 44, "vis params: probe offset SRV moved");
-static_assert(sizeof(BakedGIVisParams)                         == 48, "vis params: size changed");
+static_assert(offsetof(BakedGIVisParams, singleProbeIndex)     == 48, "vis params: single probe index moved");
+static_assert(sizeof(BakedGIVisParams)                         == 52, "vis params: size changed");
 
 static_assert(offsetof(BakedGIBakeParams, seedDir)             == 68, "bake params: seedDir moved");
 static_assert(offsetof(BakedGIBakeParams, sunState)            == 72, "bake params: sunState moved");
 static_assert(offsetof(BakedGIBakeParams, batchIndex)          == 76, "bake params: batchIndex moved");
 static_assert(offsetof(BakedGIBakeParams, probeOffsetSRVIdx)   == 80, "bake params: probe offset SRV moved");
-static_assert(sizeof(BakedGIBakeParams)                        == 84, "bake params: size changed");
+static_assert(offsetof(BakedGIBakeParams, singleProbeIndex)    == 84, "bake params: single probe index moved");
+static_assert(sizeof(BakedGIBakeParams)                        == 88, "bake params: size changed");
 static_assert(sizeof(BakedGIBakeParams) <= sizeof(DDGIParams), "bake params exceed root slot 12");
+// Partial bake starts in the converged buffer and must land there again.
+static_assert((BakedGI::kBakeIterations % 2u) == 1u, "partial bake needs an odd iteration count");
 
 static_assert(offsetof(BakedGIRayDebugParams, seedDir)         == 56, "ray-debug params: seedDir moved");
 static_assert(offsetof(BakedGIRayDebugParams, sunState)        == 60, "ray-debug params: sunState moved");
@@ -99,7 +104,8 @@ static_assert(offsetof(FrameConstants, bakedGIDebugOverlaySRVIndex) == 1216, "de
 static_assert(offsetof(FrameConstants, bakedGIProbeOffsetSRVIndex) == 1220, "probe offset SRV moved");
 static_assert(offsetof(FrameConstants, bakedGIActiveProbeSRVIndex) == 1224, "active probe SRV moved");
 static_assert(offsetof(FrameConstants, bakedGIActiveProbeCount)    == 1228, "active probe count moved");
-static_assert(sizeof(FrameConstants)                           == 1232, "FrameConstants size changed");
+static_assert(offsetof(FrameConstants, skyMatrixUAVIdx)            == 1232, "sky matrix UAV moved");
+static_assert(sizeof(FrameConstants)                           == 1236, "FrameConstants size changed");
 // The retired SH9 sky-visibility SRV index. The FIELD is permanently inert
 // (the V views that read it are gone; FrameConstants is append-only), and the
 // assert keeps the offset stable for the fields after it. Measured with dxc:
@@ -453,17 +459,6 @@ void BakedGI::CreatePipelines(ID3D12Device* device, ID3D12RootSignature* rootSig
         }
     }
 
-    // --- Fetch-side sky ambient matrix (option A) ---
-    // Probe independent and fixed size (16x9 float4 = 2304 B), so it is created
-    // ONCE and outlives re-bakes: the fold rewrites it per dispatch, and its
-    // content is a pure function of the sky. m_SkyMatrixWritten stays false
-    // until the first fold, so the fetch never reads creation garbage.
-    if (!CreateStructuredBuffer(m_SkyAmbientMatrix, sizeof(float) * 4, kSkyAmbientMatrixFloat4s,
-                                D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                "SB_BakedGISkyAmbientMatrix"))
-    {
-        std::cerr << "[BakedGI] Failed to create the sky ambient matrix" << std::endl;
-    }
 }
 
 bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
@@ -622,6 +617,7 @@ bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdLis
         vp.metaUAVIdx = (uint32_t)m_Meta.uavIndex;
         vp.skyVisBinsUAVIdx = (uint32_t)m_SkyVisBins.uavIndex;
         vp.probeOffsetSRVIdx = GetProbeOffsetSRVIndex();
+        vp.singleProbeIndex  = kSingleProbeNone; // whole grid
 
         cmdList->SetComputeRoot32BitConstants(12, sizeof(BakedGIVisParams) / 4, &vp, 0);
         cmdList->SetPipelineState(m_VisBakePSO.Get());
@@ -668,6 +664,7 @@ bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdLis
         // shipped seed even when the caller pairs the sun with a bin.
         p.seedDir            = kSunSeedOwnDir;
         p.probeOffsetSRVIdx  = GetProbeOffsetSRVIndex();
+        p.singleProbeIndex   = kSingleProbeNone; // whole grid
 
         // Each batch overwrites or updates the running mean in the same output
         // record. The other ping-pong buffer remains the feedback source.
@@ -797,6 +794,132 @@ bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdLis
               << (m_EfbBallsValid ? "per-term response balls captured"
                                   : "no per-term capture")
               << ")" << std::endl;
+    return true;
+}
+
+bool BakedGI::RecordPartialRebake(ID3D12GraphicsCommandList* cmdList,
+                                  ID3D12RootSignature* rootSignature,
+                                  D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                  D3D12_GPU_VIRTUAL_ADDRESS tlasAddress,
+                                  D3D12_GPU_VIRTUAL_ADDRESS materialsAddress,
+                                  D3D12_GPU_VIRTUAL_ADDRESS drawNodesAddress,
+                                  D3D12_GPU_VIRTUAL_ADDRESS indicesAddress,
+                                  D3D12_GPU_VIRTUAL_ADDRESS verticesAddress,
+                                  uint32_t probeIndex)
+{
+    if (!cmdList || !rootSignature || !m_Valid || !m_BakePSO || !m_VisBakePSO)
+        return false;
+    if (!m_SkyVisBinsValid || !m_SkyVisBins.resource || !m_Visibility.resource || !m_Meta.resource)
+        return false;
+    if (probeIndex >= m_ProbeCount)
+        return false;
+
+    // Offsets must be in shader-read state before the first dispatch.
+    // The upload no-ops when nothing changed.
+    RecordProbeOffsetUpload(cmdList);
+
+    cmdList->SetDescriptorHeaps(1, GraphicsHelper::GetSRVHeapAddress());
+    cmdList->SetComputeRootSignature(rootSignature);
+    cmdList->SetComputeRootConstantBufferView(0, frameCBAddress);
+    cmdList->SetComputeRootShaderResourceView(1, materialsAddress);
+    cmdList->SetComputeRootShaderResourceView(2, drawNodesAddress);
+    cmdList->SetComputeRootShaderResourceView(3, tlasAddress);
+    cmdList->SetComputeRootShaderResourceView(4, indicesAddress);
+    cmdList->SetComputeRootShaderResourceView(5, verticesAddress);
+
+    // The bins were left in a pixel-read state by the full bake. This dispatch
+    // writes the named probe only, then returns the buffer to that state.
+    m_SkyVisBins.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    BakedGIVisParams vp = {};
+    vp.gridMinX = m_GridMin.x; vp.gridMinY = m_GridMin.y; vp.gridMinZ = m_GridMin.z;
+    vp.spacing  = m_Spacing;
+    vp.dimX = m_DimX; vp.dimY = m_DimY; vp.dimZ = m_DimZ;
+    vp.probeCount = m_ProbeCount;
+    vp.visUAVIdx  = (uint32_t)m_Visibility.uavIndex;
+    vp.metaUAVIdx = (uint32_t)m_Meta.uavIndex;
+    vp.skyVisBinsUAVIdx = (uint32_t)m_SkyVisBins.uavIndex;
+    vp.probeOffsetSRVIdx = GetProbeOffsetSRVIndex();
+    vp.singleProbeIndex  = probeIndex;
+
+    cmdList->SetComputeRoot32BitConstants(12, sizeof(BakedGIVisParams) / 4, &vp, 0);
+    cmdList->SetPipelineState(m_VisBakePSO.Get());
+    cmdList->Dispatch(1, 1, 1);
+
+    D3D12_RESOURCE_BARRIER visBarriers[3] = {
+        CD3DX12_RESOURCE_BARRIER::UAV(m_Visibility.resource.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_Meta.resource.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_SkyVisBins.resource.Get()),
+    };
+    cmdList->ResourceBarrier(3, visBarriers);
+    m_SkyVisBins.Transition(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                      | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+    // Start in the buffer the runtime is reading. An odd iteration count puts
+    // the converged term back into that same buffer. Every other probe is not
+    // written, so its converged records stay valid feedback.
+    uint32_t cur = m_FinalResponse;
+    for (uint32_t it = 0; it < kBakeIterations; ++it)
+    {
+        BakedGIBakeParams p = {};
+        p.gridMinX = m_GridMin.x; p.gridMinY = m_GridMin.y; p.gridMinZ = m_GridMin.z;
+        p.spacing  = m_Spacing;
+        p.dimX = m_DimX; p.dimY = m_DimY; p.dimZ = m_DimZ;
+        p.probeCount = m_ProbeCount;
+        p.responseUAVIdx     = (uint32_t)m_Response[cur].uavIndex;
+        p.responsePrevSRVIdx = (uint32_t)m_Response[1 - cur].srvIndex;
+        p.metaUAVIdx         = (uint32_t)m_Meta.uavIndex;
+        p.iteration          = it;
+        p.visSRVIdx          = (uint32_t)m_Visibility.srvIndex;
+        p.isSunPass          = 0u;
+        p.seedDir            = kSunSeedOwnDir;
+        p.probeOffsetSRVIdx  = GetProbeOffsetSRVIndex();
+        p.singleProbeIndex   = probeIndex;
+
+        for (uint32_t batch = 0; batch < kBakeGatherBatches; ++batch)
+        {
+            p.batchIndex = batch;
+            cmdList->SetComputeRoot32BitConstants(12, sizeof(BakedGIBakeParams) / 4, &p, 0);
+            cmdList->SetPipelineState(m_BakePSO.Get());
+            cmdList->Dispatch(1, kDirections / 8, 1);
+
+            D3D12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::UAV(m_Response[cur].resource.Get());
+            cmdList->ResourceBarrier(1, &barrier);
+
+            if (m_SunResponse[0].resource)
+            {
+                for (uint32_t st = 0; st < kSunStates; ++st)
+                {
+                    BakedGIBakeParams sp = p;
+                    sp.isSunPass          = 1u;
+                    sp.sunState           = st;
+                    const DirectX::XMFLOAT3 d = SunDirectionAtHourCPU(st);
+                    sp.sunDirX            = d.x;
+                    sp.sunDirY            = d.y;
+                    sp.sunDirZ            = d.z;
+                    sp.responseUAVIdx     = (uint32_t)m_SunResponse[cur].uavIndex;
+                    sp.responsePrevSRVIdx = (uint32_t)m_SunResponse[1 - cur].srvIndex;
+                    sp.seedDir            = st;
+
+                    cmdList->SetComputeRoot32BitConstants(12, sizeof(BakedGIBakeParams) / 4, &sp, 0);
+                    cmdList->SetPipelineState(m_BakePSO.Get());
+                    cmdList->Dispatch(1, 1, 1);
+                }
+
+                D3D12_RESOURCE_BARRIER sunBarrier =
+                    CD3DX12_RESOURCE_BARRIER::UAV(m_SunResponse[cur].resource.Get());
+                cmdList->ResourceBarrier(1, &sunBarrier);
+            }
+        }
+
+        m_FinalResponse = cur;
+        cur = 1u - cur;
+    }
+
+    m_FinalSunResponse = m_FinalResponse;
+    std::cout << "[BakedGI] Partial bake recorded (probe " << probeIndex
+              << ", " << kBakeIterations
+              << " iterations, other probes frozen)" << std::endl;
     return true;
 }
 
@@ -2673,9 +2796,13 @@ void BakedGI::WriteCacheFile(const std::string& scenePath)
 
 void BakedGI::RecordUpdate(ID3D12GraphicsCommandList* cmdList, ID3D12RootSignature* rootSignature,
                            D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
-                           const DirectX::XMFLOAT3& sunIrradiance, float hour)
+                           const DirectX::XMFLOAT3& sunIrradiance, float hour,
+                           uint32_t singleProbeIndex)
 {
     if (!m_Valid || !m_UpdatePSO)
+        return;
+    const bool singleProbe = (singleProbeIndex != kSingleProbeNone);
+    if (singleProbe && singleProbeIndex >= m_ProbeCount)
         return;
 
     BakedGIUpdateParams p = {};
@@ -2702,22 +2829,16 @@ void BakedGI::RecordUpdate(ID3D12GraphicsCommandList* cmdList, ID3D12RootSignatu
     p.gridMinX = m_GridMin.x; p.gridMinY = m_GridMin.y; p.gridMinZ = m_GridMin.z;
     p.spacing  = m_Spacing;
     p.dimX = m_DimX; p.dimY = m_DimY; p.dimZ = m_DimZ;
-    // Option A: the fold's V term is gone. What remains of the ambient here is
-    // the MATRIX write: probe 0 stores the 16x9 sky-quadrature block the fetch
-    // multiplies by the cage-blended per-bin visibility. The fold reads
-    // nothing else of the ambient — the gate is the SRVs' sentinels alone.
-    p.skyMatrixUAVIdx  = (uint32_t)m_SkyAmbientMatrix.uavIndex;
-
-    // The matrix alternates UAV (fold writes) and read state (fetch reads), so
-    // put it back in UAV for this write. First-fold case: creation left it in
-    // UAV and the Transition guard makes this free.
-    m_SkyAmbientMatrix.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    p.singleProbeIndex = singleProbeIndex;
 
     cmdList->SetComputeRootSignature(rootSignature);
     cmdList->SetComputeRootConstantBufferView(0, frameCBAddress);
     cmdList->SetComputeRoot32BitConstants(12, sizeof(BakedGIUpdateParams) / 4, &p, 0);
     cmdList->SetPipelineState(m_UpdatePSO.Get());
-    cmdList->Dispatch((m_ProbeCount + 63) / 64, 1, 1);
+    if (singleProbe)
+        cmdList->Dispatch(1, 1, 1);
+    else
+        cmdList->Dispatch((m_ProbeCount + 63) / 64, 1, 1);
 
     D3D12_RESOURCE_BARRIER barriers[3] = {
         CD3DX12_RESOURCE_BARRIER::UAV(m_LitProbes.resource.Get()),
@@ -2725,13 +2846,4 @@ void BakedGI::RecordUpdate(ID3D12GraphicsCommandList* cmdList, ID3D12RootSignatu
         CD3DX12_RESOURCE_BARRIER::UAV(m_LitProbesSun.resource.Get()),
     };
     cmdList->ResourceBarrier(3, barriers);
-
-    // The fetch reads the matrix from the PIXEL stage on this and later
-    // frames, so leave the read state here and now. A Transition barrier is a
-    // full barrier, so it also orders the matrix write against the fetch.
-    // PIXEL comes FIRST in the state mask on purpose: the call wraps, and a
-    // single-line grep for the buffer must still show the pixel flag.
-    m_SkyAmbientMatrix.Transition(cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-                                                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    m_SkyMatrixWritten = true;
 }

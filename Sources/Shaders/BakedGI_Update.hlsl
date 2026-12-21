@@ -11,18 +11,14 @@
 //        R = bounces. The DIRECT-DELTA visibility V and its occluded first-bounce
 //        sky term are GONE from the fold (option A): the runtime FETCH now adds
 //        the occluded direct sky per receiver, blended with the same cage weights
-//        that gate the bounce. What this pass keeps of it is the AMBIENT MATRIX:
-//        thread 0 writes M[i][lm] = wq * L_sky(W_i) * A_l * Y_lm(W_i), the
-//        16x9 RGB block the fetch multiplies by the cage-blended per-bin V.
-//        The matrix is probe independent, so one lane's write serves the grid.
+//        that gate the bounce. The sky pass writes the ambient matrix.
 //   sun: the 17 baked hour states bracket the current hour, and the fold reads
 //        exactly the two that do. The response is INDIRECT-ONLY, so there is no
 //        double count with the runtime-exact direct sun.
 //
 // Writes THREE buffers: the sky-sourced and sun-sourced splits, and the
 // TOTAL as their exact sum (the runtime fetch reads only the total; the
-// splits feed the Lit Sky / Lit Sun debug ball views), plus the ambient
-// matrix once per dispatch.
+// splits feed the Lit Sky / Lit Sun debug ball views).
 // =============================================================================
 #include "CommonTracing.hlsl"
 
@@ -37,7 +33,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
 {
     uint3 dims = uint3(Upd.dimX, Upd.dimY, Upd.dimZ);
     uint probeCount = dims.x * dims.y * dims.z;
+    // Full grid: dtid.x is the probe. A single-probe fold dispatches one
+    // group, and only lane 0 of that group writes the named probe.
     uint probe = dtid.x;
+    if (Upd.singleProbeIndex != 0xFFFFFFFFu)
+    {
+        if (dtid.x != 0u)
+            return;
+        probe = Upd.singleProbeIndex;
+    }
     if (probe >= probeCount)
         return;
 
@@ -51,8 +55,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
     RWStructuredBuffer<float4> lit     = ResourceDescriptorHeap[Upd.litUAVIdx];
     RWStructuredBuffer<float4> litSky  = ResourceDescriptorHeap[Upd.litSkyUAVIdx];
     RWStructuredBuffer<float4> litSun  = ResourceDescriptorHeap[Upd.litSunUAVIdx];
-    // The ambient matrix (option A): probe independent, so ONE thread writes it.
-    RWStructuredBuffer<float4> skyMatrix = ResourceDescriptorHeap[Upd.skyMatrixUAVIdx];
 
     float3 sunE   = float3(Upd.sunIrradianceX, Upd.sunIrradianceY, Upd.sunIrradianceZ);
 
@@ -74,16 +76,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
         [unroll]
         for (uint skyLm = 0; skyLm < 9; ++skyLm)
             Lsky += skySH9[skyLm].rgb * basis[skyLm] / BakedGIA_l(skyLm);
-
-        // The ambient matrix row for this bin: everything the fetch needs of
-        // the sky EXCEPT the receiver's visibility. wq x L_sky x A_l x Y_lm.
-        if (probe == 0u)
-        {
-            [unroll]
-            for (uint mlm = 0; mlm < 9; ++mlm)
-                skyMatrix[i * 9u + mlm] =
-                    float4(skyWeight * Lsky * BakedGIA_l(mlm) * basis[mlm], 0.0f);
-        }
 
         uint slot = (probe * BAKED_GI_DIRECTIONS + i) * BAKED_GI_RESPONSE_F;
 

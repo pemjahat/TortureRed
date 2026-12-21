@@ -48,6 +48,13 @@ public:
     // into FrameConstants each frame.
     uint32_t GetSkyCubemapSRVIndex()  const { return (uint32_t)m_SkyCubemap.srvIndex; }
     uint32_t GetSkySH9BufferSRVIndex() const { return (uint32_t)m_SkySH9Buffer.srvIndex; }
+    uint32_t GetSkyMatrixUAVIndex() const { return (uint32_t)m_SkyMatrix.uavIndex; }
+    // Sentinel until the first sky bake writes the matrix. 0 is a legal descriptor.
+    static constexpr uint32_t kMatrixNoSRV = 0xFFFFFFFFu;
+    uint32_t GetSkyMatrixSRVIndex() const
+    {
+        return m_MatrixWritten ? (uint32_t)m_SkyMatrix.srvIndex : kMatrixNoSRV;
+    }
 
     // Prompt a re-bake on the next Execute() call (e.g. after sun direction changes).
     void MarkDirty() { m_Dirty = true; }
@@ -72,6 +79,9 @@ private:
     void DispatchSH9Projection(ID3D12GraphicsCommandList* cmdList,
                                ID3D12RootSignature* rootSignature,
                                D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress);
+    void DispatchMatrixBuild(ID3D12GraphicsCommandList* cmdList,
+                             ID3D12RootSignature* rootSignature,
+                             D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress);
 
     static constexpr UINT kCubemapSize   = 128;  // 128x128 per face, 6 faces
     static constexpr UINT kCubemapFaces  = 6;
@@ -79,9 +89,11 @@ private:
 
     GPUTexture m_SkyCubemap;          // TextureCube, 128x128x6 R16G16B16A16_FLOAT
     GPUBuffer  m_SkySH9Buffer;        // RWStructuredBuffer<float4>, 9 elements
+    GPUBuffer  m_SkyMatrix;           // RWStructuredBuffer<float4>, 16x9
     GPUBuffer  m_StagingBuffer;       // UPLOAD buffer for cubemap data transfer
 
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_ProjectSH9PSO;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_BuildMatrixPSO;
 
     // Dirty tracking
     float m_LastTurbidity    = -1.0f;
@@ -89,6 +101,7 @@ private:
     float m_LastSunElevation = -999.0f;
     bool  m_Dirty            = true;
     bool  m_ResourcesCreated = false;
+    bool  m_MatrixWritten    = false;
 
     // Sun irradiance (RGB) computed from the spectral Hosek-Wilkie solar radiance function.
     // Computed once per sun-direction / turbidity / albedo change, replaces the directional

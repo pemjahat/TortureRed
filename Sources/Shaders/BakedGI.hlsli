@@ -113,6 +113,8 @@ uint BakedGIFlatten(uint3 c, uint3 dims)
 
 // "No offset buffer" sentinel. 0 is a legal descriptor index.
 #define BAKED_GI_OFFSET_NO_SRV 0xFFFFFFFFu
+// "No active-probe list." A full-grid dispatch. 0 is a legal descriptor index.
+#define BAKED_GI_ACTIVE_NO_SRV 0xFFFFFFFFu
 
 // Lattice point plus the stored offset. The trilinear CELL stays on the
 // lattice; this is the world position rays, backface tests, and Chebyshev
@@ -786,10 +788,10 @@ float3 SampleBakedGIProbeFrom(uint litSrvIndex, float3 worldPos, float3 N, float
     // its bounce nor its sky.
     if (ambientOn)
     {
-        // SB_BakedGISkyAmbientMatrix — the fold (BakedGI_Update.hlsl, probe 0)
-        // writes this once per dispatch; BakedGI::RecordUpdate leaves it in
-        // PIXEL|NON_PIXEL. Grep note: the fetch reaches it through
-        // FrameCB.bakedGIAmbientMatrixSRVIndex, not the buffer name.
+        // SB_SkyAmbientMatrix — the sky pass writes this after the SH9
+        // projection and leaves it in PIXEL|NON_PIXEL. Grep note: the fetch
+        // reaches it through FrameCB.bakedGIAmbientMatrixSRVIndex, not the
+        // buffer name.
         StructuredBuffer<float4> skyMatrix = ResourceDescriptorHeap[FrameCB.bakedGIAmbientMatrixSRVIndex];
         [unroll]
         for (uint ab = 0u; ab < BAKED_GI_DIRECTIONS; ++ab)

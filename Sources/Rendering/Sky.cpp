@@ -334,6 +334,15 @@ void Sky::CreateResources(ID3D12Device* /*device*/, uint32_t /*internalWidth*/, 
         return;
     }
 
+    // --- Ambient matrix: 16x9 float4 = 2304 bytes. Written after SH9. ---
+    if (!CreateStructuredBuffer(m_SkyMatrix, sizeof(float) * 4, 16u * 9u,
+                                D3D12_HEAP_TYPE_DEFAULT,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "SB_SkyAmbientMatrix"))
+    {
+        std::cerr << "[Sky] Failed to create the sky ambient matrix" << std::endl;
+        return;
+    }
+
     // --- Staging buffer for cubemap upload ---
     // 128×128×6 RGBA16F = 128*128*6*8 bytes = 786,432 bytes
     constexpr UINT64 kStagingSize = kCubemapSize * kCubemapSize * kCubemapFaces * 8ULL;
@@ -370,6 +379,18 @@ void Sky::CreatePipelines(ID3D12Device* device, ID3D12RootSignature* rootSignatu
     else
     {
         std::cerr << "[Sky] Failed to compile Sky_ProjectSH9.hlsl" << std::endl;
+    }
+
+    auto matrixCS = GraphicsHelper::CompileShader("Shaders/Sky_BuildMatrix.hlsl", "main", "cs_6_6");
+    if (!matrixCS.empty())
+    {
+        computeDesc.CS = { matrixCS.data(), matrixCS.size() };
+        device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&m_BuildMatrixPSO));
+        std::cout << "[Sky] ambient matrix PSO created" << std::endl;
+    }
+    else
+    {
+        std::cerr << "[Sky] Failed to compile Sky_BuildMatrix.hlsl" << std::endl;
     }
 }
 
@@ -580,6 +601,21 @@ void Sky::DispatchSH9Projection(ID3D12GraphicsCommandList* cmdList,
     std::cout << "[Sky] SH9 projection dispatched" << std::endl;
 }
 
+void Sky::DispatchMatrixBuild(ID3D12GraphicsCommandList* cmdList,
+                              ID3D12RootSignature* rootSignature,
+                              D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress)
+{
+    if (!m_BuildMatrixPSO) return;
+
+    cmdList->SetDescriptorHeaps(1, GraphicsHelper::GetSRVHeapAddress());
+    cmdList->SetComputeRootSignature(rootSignature);
+    cmdList->SetComputeRootConstantBufferView(0, frameCBAddress);
+    cmdList->SetPipelineState(m_BuildMatrixPSO.Get());
+    cmdList->Dispatch(1, 1, 1);
+
+    std::cout << "[Sky] ambient matrix dispatched" << std::endl;
+}
+
 // ---------------------------------------------------------------------------
 // NeedsRebake — read-only. The flag stays set until Execute records both the
 // cubemap upload and the SH9 projection.
@@ -598,8 +634,9 @@ bool Sky::NeedsRebake(const LightConstants& sunLight, float turbidity, float gro
 }
 
 // ---------------------------------------------------------------------------
-// Execute — records the cubemap upload and the SH9 projection. Sun irradiance
-// is computed earlier, on the CPU, before any command list is opened.
+// Execute — records the cubemap upload, the SH9 projection, and the ambient
+// matrix. Sun irradiance is computed earlier, on the CPU, before any command
+// list is opened.
 // ---------------------------------------------------------------------------
 
 void Sky::Execute(ID3D12GraphicsCommandList* cmdList, ID3D12RootSignature* rootSignature,
@@ -610,11 +647,11 @@ void Sky::Execute(ID3D12GraphicsCommandList* cmdList, ID3D12RootSignature* rootS
     if (!NeedsRebake(sunLight, turbidity, groundAlbedo))
         return;
 
-    if (!m_ProjectSH9PSO)
+    if (!m_ProjectSH9PSO || !m_BuildMatrixPSO)
     {
         // Leave the dirty flag set. Clearing it here would skip the cubemap
         // the frame the projection PSO shows up.
-        std::cerr << "[Sky] SH9 projection PSO is missing — cubemap bake skipped" << std::endl;
+        std::cerr << "[Sky] sky PSO is missing — cubemap bake skipped" << std::endl;
         return;
     }
 
@@ -628,6 +665,14 @@ void Sky::Execute(ID3D12GraphicsCommandList* cmdList, ID3D12RootSignature* rootS
     TransitionSH9ToUAV(cmdList);
     DispatchSH9Projection(cmdList, rootSignature, frameCBAddress);
     TransitionSH9ToSRV(cmdList);
+
+    m_SkyMatrix.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    DispatchMatrixBuild(cmdList, rootSignature, frameCBAddress);
+    D3D12_RESOURCE_BARRIER matrixBarrier = CD3DX12_RESOURCE_BARRIER::UAV(m_SkyMatrix.resource.Get());
+    cmdList->ResourceBarrier(1, &matrixBarrier);
+    m_SkyMatrix.Transition(cmdList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                                      | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    m_MatrixWritten = true;
 
     // Both the upload and the projection are on the command list now.
     m_LastTurbidity    = turbidity;

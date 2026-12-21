@@ -188,7 +188,6 @@ ConstantBuffer<FrameConstants> FrameCB : register(b0);
 // orange. The list is sorted, so the test is a binary search. The sentinel
 // and a zero count both mean "nothing selected".
 #define BAKED_GI_DEBUG_ACTIVE    12u
-#define BAKED_GI_ACTIVE_NO_SRV   0xFFFFFFFFu
 
 // "No photon map" sentinel for bakedGIPhotonSRVIndex. One value with two
 // spellings: this is the shader's, and BakedGI::kPhotonNoSRV (BakedGI.h) is

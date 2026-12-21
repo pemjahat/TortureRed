@@ -527,8 +527,8 @@ struct FrameConstants {
     //   bakedGIVisBinsSRVIndex     StructuredBuffer<float>, 16 open-ray
     //                              fractions per probe (one for each fold
     //                              bin), or the no-bins sentinel.
-    //   bakedGIAmbientMatrixSRVIndex  StructuredBuffer<float4>, the fold's
-    //                              16x9 ambient matrix M[i][lm] =
+    //   bakedGIAmbientMatrixSRVIndex  StructuredBuffer<float4>, the sky
+    //                              pass's 16x9 ambient matrix M[i][lm] =
     //                              (2pi/16) x L_sky(W_i) x A_l x Y_lm(W_i),
     //                              or the sentinel.
     //   bakedGIAmbientSky          RETIRED and INERT (2026-11-06): the
@@ -582,6 +582,10 @@ struct FrameConstants {
     // prefix the shader binary-searches. Appended: 1224 and 1228, sizeof 1232.
     uint  bakedGIActiveProbeSRVIndex;
     uint  bakedGIActiveProbeCount;
+
+    // UAV of the 16x9 sky ambient matrix. The sky pass writes it after the
+    // SH9 projection. 0 is a legal descriptor. APPENDED: 1232, sizeof 1236.
+    uint  skyMatrixUAVIdx;
 };
 
 // Root constants (compute slot 12 / b2) for the BakedGI bake dispatches.
@@ -647,8 +651,12 @@ struct BakedGIBakeParams {
     uint  batchIndex;
 
     // SRV of the per-probe offset (float4 xyz). 0xFFFFFFFF = lattice only.
-    // APPENDED last: offset 80, sizeof 84 (21 dwords), below the 30-dword slot.
+    // APPENDED: offset 80.
     uint  probeOffsetSRVIdx;
+
+    // One probe to rebake. 0xFFFFFFFF = the dispatch walks the whole grid.
+    // APPENDED: offset 84, sizeof 88 (22 dwords), below the 30-dword slot.
+    uint  singleProbeIndex;
 };
 
 // Root constants for the per-frame lit-probe update dispatch.
@@ -674,19 +682,9 @@ struct BakedGIUpdateParams {
     uint  dimX, dimY, dimZ;
     uint  sunResponseSRVIdx; // SRV: per-probe sun response, stride BAKED_GI_SUN_STATES
 
-    // ---- Sky-ambient matrix output ----
-    //
-    // The fold's V term is GONE (the sky ambient is fetch-side now — option A).
-    // What stays in the fold is the per-frame AMBIENT MATRIX write: thread 0
-    // stores M[i][lm] = (2pi/16) * L_sky(W_i) * A_l * Y_lm(W_i), a 16x9 RGB
-    // block the runtime fetch multiplies by the receiver's cage-blended
-    // per-bin visibility. Written every fold dispatch (the sky is a pure
-    // function of the hour, so a clean frame reuses the last matrix).
-    //
-    // Measured on both sides after the fold-V removal: skyMatrixUAVIdx 68,
-    // sizeof 72 (18 dwords). The shared root slot 12 is sized by the 30-dword
-    // DDGIParams, so this struct does not grow the slot.
-    uint  skyMatrixUAVIdx; // RW: 16x9 float4, the fold's ambient matrix
+    // One probe to fold. 0xFFFFFFFF = fold the whole grid.
+    // APPENDED: offset 68, sizeof 72 (18 dwords).
+    uint  singleProbeIndex;
 };
 
 
@@ -814,8 +812,12 @@ struct BakedGIVisParams {
     uint  skyVisBinsUAVIdx;
 
     // SRV of the per-probe offset (float4 xyz). 0xFFFFFFFF = lattice only.
-    // APPENDED last: offset 44, sizeof 48 (12 dwords).
+    // APPENDED: offset 44.
     uint  probeOffsetSRVIdx;
+
+    // One probe to rebake. 0xFFFFFFFF = one group per grid probe.
+    // APPENDED: offset 48, sizeof 52 (13 dwords).
+    uint  singleProbeIndex;
 };
 
 // Root constants for the per-term response-ball fold (debug view 8). One

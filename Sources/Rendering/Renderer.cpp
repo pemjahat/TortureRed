@@ -1131,6 +1131,32 @@ bool Renderer::BakeGIProbes(Model* model, float spacing, bool preserveOffsets)
     return ok;
 }
 
+bool Renderer::RebakeSingleGIProbe(Model* model, uint32_t probeIndex)
+{
+    if (!m_RayTracingSupported || !model || !m_BakedGI.IsValid())
+        return false;
+    if (probeIndex >= m_BakedGI.GetProbeCount())
+        return false;
+
+    CHECK_HR(m_CommandAllocator->Reset(), "CommandAllocator Reset failed");
+    CHECK_HR(m_CommandList->Reset(m_CommandAllocator.Get(), nullptr), "CommandList Reset failed");
+
+    const bool ok = m_BakedGI.RecordPartialRebake(m_CommandList.Get(), m_RootSignature.Get(),
+                                                   m_FrameCB.gpuAddress,
+                                                   m_AccelStructure.GetTLASGPUAddress(),
+                                                   model->GetMaterialBufferAddress(),
+                                                   model->GetDrawNodeBufferAddress(),
+                                                   model->GetGlobalIndexBufferAddress(),
+                                                   model->GetGlobalVertexBufferAddress(),
+                                                   probeIndex);
+    if (ok)
+        m_BakedGI.RecordMetaReadback(m_Device.Get(), m_CommandList.Get());
+    ExecuteCommandList();
+    if (ok)
+        m_BakedGI.LogBakeStats();
+    return ok;
+}
+
 void Renderer::UploadBakedGIProbeOffsets()
 {
     m_BakedGI.RecordProbeOffsetUpload(m_CommandList.Get());
@@ -1167,13 +1193,14 @@ bool Renderer::PhotonBakeGI(Model* model, uint32_t sunState, uint32_t raysPerAxi
 }
 
 void Renderer::DispatchBakedGIUpdate(const FrameConstants& frame, const LightConstants& sun,
-                                    float giHour)
+                                    float giHour, uint32_t singleProbeIndex)
 {
-    DispatchBakedGIUpdateOn(m_CommandList.Get(), frame, sun, giHour);
+    DispatchBakedGIUpdateOn(m_CommandList.Get(), frame, sun, giHour, singleProbeIndex);
 }
 
 void Renderer::DispatchBakedGIUpdateOn(ID3D12GraphicsCommandList* list, const FrameConstants& frame,
-                                       const LightConstants& sun, float giHour)
+                                       const LightConstants& sun, float giHour,
+                                       uint32_t singleProbeIndex)
 {
     if (!m_BakedGI.IsValid() || frame.bakedGIValid == 0)
         return;
@@ -1184,7 +1211,7 @@ void Renderer::DispatchBakedGIUpdateOn(ID3D12GraphicsCommandList* list, const Fr
     (void)sun;
 
     m_BakedGI.RecordUpdate(list, m_RootSignature.Get(), m_FrameCB.gpuAddress,
-                           m_Sky.GetSunIrradiance(), giHour);
+                           m_Sky.GetSunIrradiance(), giHour, singleProbeIndex);
 }
 
 // On-demand ray-debug re-trace. Debug only: it resets the command list and

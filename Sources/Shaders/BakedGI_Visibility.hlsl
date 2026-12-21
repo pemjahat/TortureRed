@@ -53,7 +53,10 @@ void main(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID)
 {
     // Dispatch tiles probes across (x = BAKED_GI_VIS_DISPATCH_X, y): the X
     // dispatch cap is 65535 groups and the probe cap is 131072.
-    const uint probe = gid.y * BAKED_GI_VIS_DISPATCH_X + gid.x;
+    // A single-probe rebake dispatches one group and names that probe here.
+    uint probe = gid.y * BAKED_GI_VIS_DISPATCH_X + gid.x;
+    if (Vis.singleProbeIndex != 0xFFFFFFFFu)
+        probe = Vis.singleProbeIndex;
     if (probe >= Vis.probeCount)
         return; // group-uniform: safe before the groupshared barrier
 

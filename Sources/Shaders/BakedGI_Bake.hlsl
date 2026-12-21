@@ -241,7 +241,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
 {
     uint3 dims = uint3(BakeParams.dimX, BakeParams.dimY, BakeParams.dimZ);
     uint probeCount = dims.x * dims.y * dims.z;
-    uint probe = dtid.x; // flattened probe cell
+    // Full grid: dtid.x is the probe. A single-probe rebake dispatches one
+    // X group, and only lane 0 of that group writes the named probe.
+    uint probe = dtid.x;
+    if (BakeParams.singleProbeIndex != 0xFFFFFFFFu)
+    {
+        if (dtid.x != 0u)
+            return;
+        probe = BakeParams.singleProbeIndex;
+    }
     uint dir   = dtid.y; // delta direction index
     // isSunPass: the delta light is the sun at ONE hour state. One dispatch per
     // state, so only row 0 works; sunState names which of the 17 records is
