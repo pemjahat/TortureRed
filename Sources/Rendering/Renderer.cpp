@@ -1242,7 +1242,7 @@ bool Renderer::RayDebugBakedGI(Model* model, uint32_t probeIndex,
     return ok;
 }
 
-void Renderer::DrawBakedGIProbeDebug(const FrameConstants& frame, uint32_t outputWidth, uint32_t outputHeight)
+void Renderer::DrawBakedGIProbeDebug(Model* model, const FrameConstants& frame, uint32_t outputWidth, uint32_t outputHeight)
 {
     if (!m_BakedGI.IsValid())
         return;
@@ -1286,12 +1286,12 @@ void Renderer::DrawBakedGIProbeDebug(const FrameConstants& frame, uint32_t outpu
 
     if (frame.bakedGIDebugView != 0)
     {
-        // The depth-tested PSO for every geometry view except the X-RAY cage
-        // trace (view 9), which takes the depth-less variant so the whole
-        // chain stays visible through walls.
+        // The depth-tested PSO for every geometry view except the X-RAY views:
+        // cage trace (9) and classify rays (13). Those take the depth-less
+        // variant so the chain, or a ray that enters a wall, stays visible.
         const uint32_t view = frame.bakedGIDebugView;
-        ID3D12PipelineState* pso = (view == 9u) ? m_BakedGI.GetDebugXrayPSO()
-                                                 : m_BakedGI.GetDebugPSO();
+        ID3D12PipelineState* pso = (view == 9u || view == 13u) ? m_BakedGI.GetDebugXrayPSO()
+                                                               : m_BakedGI.GetDebugPSO();
         if (!pso)
             return;
 
@@ -1379,6 +1379,24 @@ void Renderer::DrawBakedGIProbeDebug(const FrameConstants& frame, uint32_t outpu
                 return;
             m_BakedGI.TransitionRayDebugForRead(cmdList);
             instanceCount = BakedGI::kCageInstances;
+        }
+        if (view == 13u)
+        {
+            // Classify Rays. 32 thin boxes, one for each validation ray of the
+            // selected probe. The vertex shader retraces live, so the draw
+            // needs the TLAS and the geometry buffers ResolveHitSurface reads.
+            // Those graphics-root SRVs are leftover from lighting on the raster
+            // path; bind them here so the view does not depend on that leftover.
+            if (!model)
+                return;
+            cmdList->SetGraphicsRootSignature(m_RootSignature.Get());
+            cmdList->SetGraphicsRootConstantBufferView(0, m_FrameCB.gpuAddress);
+            cmdList->SetGraphicsRootShaderResourceView(1, model->GetMaterialBufferAddress());
+            cmdList->SetGraphicsRootShaderResourceView(2, model->GetDrawNodeBufferAddress());
+            cmdList->SetGraphicsRootShaderResourceView(3, m_AccelStructure.GetTLASGPUAddress());
+            cmdList->SetGraphicsRootShaderResourceView(4, model->GetGlobalIndexBufferAddress());
+            cmdList->SetGraphicsRootShaderResourceView(5, model->GetGlobalVertexBufferAddress());
+            instanceCount = BakedGI::kClassifyRayInstances;
         }
         if (view == 10u)
         {

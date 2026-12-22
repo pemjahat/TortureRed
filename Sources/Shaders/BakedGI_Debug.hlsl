@@ -157,6 +157,17 @@
 //                          would get from this probe in this direction. The
 //                          leak-hunting channel: corner-band and seam
 //                          artifacts read as unexpected bright directions.
+//  13 Classify Rays  — the 32 validation rays of ONE probe
+//                      (bakedGIRayDebugProbe). The visibility bake traces the
+//                      same 32 full-sphere fibonacci directions and writes
+//                      DEAD_BACKFACE when at least 8 of them hit a backface.
+//                      RED = that backface test fired. GREEN = a miss or a
+//                      frontface hit. The shader retraces live, so the picture
+//                      follows the current offset without a dump. X-RAY: this
+//                      view skips the depth test, so a ray that enters a wall
+//                      stays visible. A hit draws to its true distance, capped
+//                      by bakedGIRayDebugLength spacings. A miss draws to the
+//                      cap.
 //
 // Post-composite: drawn after the TAA resolve/tonemap directly onto the
 // backbuffer at output resolution — display-referred colors, no taaEnabled
@@ -186,8 +197,13 @@ ConstantBuffer<FrameConstants> FrameCB : register(b0);
 #define BAKED_GI_DEBUG_CHEBYSHEV 11u
 // Placement cubes for every probe. A probe in the camera-region list is
 // orange. The list is sorted, so the test is a binary search. The sentinel
-// and a zero count both mean "nothing selected".
+// and a zero count both mean "nothing selected". An in-radius probe whose
+// valid face neighbour differs by bakedGIIrradianceGapRatio is painted red.
 #define BAKED_GI_DEBUG_ACTIVE    12u
+// 32 classification rays of one selected probe. Instance i is ray i.
+// Must match BAKED_GI_CLASSIFY_RAYS (BakedGI.hlsli) and
+// BakedGI::kClassifyRayInstances (BakedGI.h).
+#define BAKED_GI_DEBUG_CLASSIFY  13u
 
 // "No photon map" sentinel for bakedGIPhotonSRVIndex. One value with two
 // spellings: this is the shader's, and BakedGI::kPhotonNoSRV (BakedGI.h) is
@@ -718,6 +734,66 @@ bool BakedGIActiveProbe(uint probe)
     return false;
 }
 
+// One scalar for the Active Region gap test: lit SH9 DC luminance, plus this
+// probe's own fetch-side sky ambient when those buffers are resident.
+float BakedGIProbeIrradiance(uint probe)
+{
+    StructuredBuffer<float4> lit = ResourceDescriptorHeap[FrameCB.bakedGIProbeSRVIndex];
+    float3 e = lit[probe * 9u + 0u].rgb;
+
+    if (FrameCB.bakedGIVisBinsSRVIndex != 0xFFFFFFFFu &&
+        FrameCB.bakedGIAmbientMatrixSRVIndex != 0xFFFFFFFFu)
+    {
+        StructuredBuffer<float>  visBins   = ResourceDescriptorHeap[FrameCB.bakedGIVisBinsSRVIndex];
+        StructuredBuffer<float4> skyMatrix = ResourceDescriptorHeap[FrameCB.bakedGIAmbientMatrixSRVIndex];
+        [unroll]
+        for (uint b = 0u; b < BAKED_GI_DIRECTIONS; ++b)
+            e += skyMatrix[b * 9u + 0u].rgb * visBins[probe * BAKED_GI_DIRECTIONS + b];
+    }
+    return max(dot(e, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f);
+}
+
+// True when `probe` is valid and any valid face neighbour differs by at least
+// the published ratio. Invalid neighbours are skipped: a dead probe stores
+// zero and would flag every wall.
+bool BakedGIProbeHasIrradianceGap(uint probe, uint3 dims, uint probeCount)
+{
+    StructuredBuffer<uint> meta = ResourceDescriptorHeap[FrameCB.bakedGIProbeMetaSRVIndex];
+    if (!BakedGIProbeHasRuntimeData(meta[probe]))
+        return false;
+
+    const float ratio = max(FrameCB.bakedGIIrradianceGapRatio, 1.0f);
+    const float e0 = BakedGIProbeIrradiance(probe);
+    const uint3 cell = uint3(probe % dims.x, (probe / dims.x) % dims.y, probe / (dims.x * dims.y));
+
+    const int3 face[6] = {
+        int3( 1,  0,  0), int3(-1,  0,  0),
+        int3( 0,  1,  0), int3( 0, -1,  0),
+        int3( 0,  0,  1), int3( 0,  0, -1)
+    };
+    [unroll]
+    for (uint i = 0u; i < 6u; ++i)
+    {
+        const int3 ncell = int3(cell) + face[i];
+        if (any(ncell < 0) || any(ncell >= int3(dims)))
+            continue;
+        const uint nprobe = BakedGIFlatten(uint3(ncell), dims);
+        if (nprobe >= probeCount)
+            continue;
+        if (!BakedGIProbeHasRuntimeData(meta[nprobe]))
+            continue;
+
+        const float e1 = BakedGIProbeIrradiance(nprobe);
+        const float hi = max(e0, e1);
+        const float lo = min(e0, e1);
+        if (hi <= 0.0f)
+            continue;
+        if (hi >= ratio * max(lo, hi * 1e-6f))
+            return true;
+    }
+    return false;
+}
+
 VSOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
 {
     VSOut o;
@@ -1116,6 +1192,53 @@ VSOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
         return o;
     }
 
+    // --- Mode 13: Classify Rays — the 32 validation rays of ONE probe ---
+    // Same loop as BakedGI_Visibility.hlsl: origin probePos + dir * 0.001,
+    // TMin 0.001, TMax 1e4, backface when the hit normal points along the ray.
+    // Live retrace, so an offset change shows before the next bake. No dump.
+    if (mode == BAKED_GI_DEBUG_CLASSIFY)
+    {
+        if (instance >= BAKED_GI_CLASSIFY_RAYS)
+            return o;
+        const uint probe = FrameCB.bakedGIRayDebugProbe;
+        if (probe >= probeCount)
+            return o;
+
+        const float3 probePos = BakedGIProbeCellPos(probe, dims, gridMin, spacing);
+        const float3 dir = BakedGIClassifyDirection(instance, BAKED_GI_CLASSIFY_RAYS);
+        const float  cap = max(FrameCB.bakedGIRayDebugLength, 0.5f) * spacing;
+
+        RayDesc ray;
+        ray.Origin    = probePos + dir * 0.001f;
+        ray.Direction = dir;
+        ray.TMin      = 0.001f;
+        ray.TMax      = 1e4f;
+        RayQuery<RAY_FLAG_NONE> q;
+        q.TraceRayInline(g_Scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFF, ray);
+        while (q.Proceed()) { /* non-opaque candidates do not block */ }
+
+        bool  backface = false;
+        float len      = cap;
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            Surface surf;
+            ResolveHitSurface(ray, q.CommittedRayT(), q.CommittedInstanceIndex(),
+                              q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(), surf);
+            backface = dot(surf.normal, dir) >= 0.0f;
+            // Ray origin is 0.001 past the probe, so the drawn length from the
+            // probe centre is that offset plus the committed T.
+            len = min(0.001f + q.CommittedRayT(), cap);
+        }
+
+        o.color = backface ? float4(0.95f, 0.15f, 0.15f, 1.0f)
+                           : float4(0.10f, 0.90f, 0.20f, 1.0f);
+        const float3 world = OrientedBoxVertex(probePos, dir, len,
+                                               spacing * BAKED_GI_RAYFAN_BOX_HALF,
+                                               kCubeTris[vid % 36u]);
+        o.pos = mul(float4(world, 1.0f), FrameCB.viewProjUnjittered);
+        return o;
+    }
+
     // --- Mode 10: Photon Map — first-bounce sun deposits of ONE hour state ---
     // One small cube per deposited photon, at the deposit's position. The DOT
     // SPACING is the distribution read: dense where the sun's flux lands near
@@ -1385,7 +1508,8 @@ VSOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
 
     // Placement (1) and Active Region (12) share this cube. The lit views draw
     // their spheres above, in their own branch. Active Region then repaints a
-    // probe orange when it is in the camera-region list.
+    // probe orange when it is in the camera-region list, or red when that
+    // in-radius probe has a large irradiance gap to a valid face neighbour.
     //
     // Green = VALID. Red = DEAD_BACKFACE (the complement). See BakedGI.hlsli.
     o.color = valid ? float4(0.1f, 0.9f, 0.2f, 1.0f)
@@ -1396,6 +1520,8 @@ VSOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
     {
         o.color = float4(1.0f, 0.45f, 0.05f, 1.0f);
         cube = spacing * 0.07f;
+        if (BakedGIProbeHasIrradianceGap(probe, dims, probeCount))
+            o.color = float4(0.95f, 0.15f, 0.15f, 1.0f);
     }
 
     const float3 c = kCubeTris[vid % 36u];
@@ -1411,7 +1537,8 @@ float4 PSMain(VSOut i) : SV_Target
     // traced ray hit. The renderer binds the DEPTH-LESS PSO variant for this
     // view, so the bound DSV never rejects its geometry; this early return is
     // the shader-side half of the same contract.
-    if (FrameCB.bakedGIDebugView == BAKED_GI_DEBUG_CAGE)
+    if (FrameCB.bakedGIDebugView == BAKED_GI_DEBUG_CAGE ||
+        FrameCB.bakedGIDebugView == BAKED_GI_DEBUG_CLASSIFY)
         return i.color;
 
     // Scene occlusion is the DSV now: the geometry views draw at INTERNAL

@@ -105,7 +105,8 @@ static_assert(offsetof(FrameConstants, bakedGIProbeOffsetSRVIndex) == 1220, "pro
 static_assert(offsetof(FrameConstants, bakedGIActiveProbeSRVIndex) == 1224, "active probe SRV moved");
 static_assert(offsetof(FrameConstants, bakedGIActiveProbeCount)    == 1228, "active probe count moved");
 static_assert(offsetof(FrameConstants, skyMatrixUAVIdx)            == 1232, "sky matrix UAV moved");
-static_assert(sizeof(FrameConstants)                           == 1236, "FrameConstants size changed");
+static_assert(offsetof(FrameConstants, bakedGIIrradianceGapRatio)  == 1236, "irradiance-gap ratio moved");
+static_assert(sizeof(FrameConstants)                           == 1240, "FrameConstants size changed");
 // The retired SH9 sky-visibility SRV index. The FIELD is permanently inert
 // (the V views that read it are gone; FrameConstants is append-only), and the
 // assert keeps the offset stable for the fields after it. Measured with dxc:
@@ -151,6 +152,7 @@ static_assert(BAKED_GI_RAY_SHADOW_BLOCKED == 2u, "ray record: shadow status BLOC
 // instance-count branch, so it is checked against the mirror it must agree with.
 static_assert(BakedGI::kRayFanChannelDeltaDirs == 7u, "ray fan: DeltaDirections channel moved");
 static_assert(BakedGI::kRayFanChannelVHitRay   == 8u, "ray fan: VHit Ray channel moved");
+static_assert(BakedGI::kClassifyRayInstances == 32u, "classify rays: instance count moved");
 // The photon deposit stride and capacity are read by the emit dispatch's
 // buffer sizing, the shader's slot clamp and the debug view's record walk, so
 // a change must fail somewhere that names it. The shader's mirrors are

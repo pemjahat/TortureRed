@@ -147,6 +147,7 @@ void Application::Initialize()
     m_FrameConstants.bakedGIProbeOffsetSRVIndex = BakedGI::kProbeOffsetNoSRV;
     m_FrameConstants.bakedGIActiveProbeSRVIndex = BakedGI::kActiveProbeNoSRV;
     m_FrameConstants.bakedGIActiveProbeCount = 0;
+    m_FrameConstants.bakedGIIrradianceGapRatio = 20.0f;
     m_FrameConstants.bakedGIDebugScale = 1.0f;
     // Ray-debug constants: the SRV index starts at the "no buffer" sentinel
     // (0xFFFFFFFF), not 0, because 0 is a legal descriptor index. The Ray Fan
@@ -651,6 +652,7 @@ void Application::Update(float deltaTime)
                 m_Camera, m_BakedGIActiveRadius, m_BakedGIActiveFrustum, gi.GetSpacing()));
             m_FrameConstants.bakedGIActiveProbeSRVIndex = gi.GetActiveProbeSRVIndex();
             m_FrameConstants.bakedGIActiveProbeCount = gi.GetActiveProbeCount();
+            m_FrameConstants.bakedGIIrradianceGapRatio = m_BakedGIIrradianceGapRatio;
         }
         else
         {
@@ -807,7 +809,21 @@ void Application::FillRayDebugConstants()
     BakedGI& gi = m_Renderer.GetBakedGI();
     const bool hasRayDebugBuffer = gi.HasRayDebugBuffer();
     m_FrameConstants.bakedGIRayDebugSRVIndex = hasRayDebugBuffer ? gi.GetRayDebugSRVIndex() : 0xFFFFFFFFu;
-    m_FrameConstants.bakedGIRayDebugProbe    = hasRayDebugBuffer ? gi.GetRayDebugProbe() : 0u;
+    // Ray Fan and Cage Trace read the dumped probe, so the picture matches the
+    // records. Classify Rays (view 13) retraces live and follows the UI field,
+    // dump or no dump.
+    if (m_BakedGIDebugView == 13)
+    {
+        uint32_t probe = (uint32_t)std::max(0, m_RayDebugProbeIndex);
+        const uint32_t count = gi.GetProbeCount();
+        if (count > 0u && probe >= count)
+            probe = count - 1u;
+        m_FrameConstants.bakedGIRayDebugProbe = probe;
+    }
+    else
+    {
+        m_FrameConstants.bakedGIRayDebugProbe = hasRayDebugBuffer ? gi.GetRayDebugProbe() : 0u;
+    }
     m_FrameConstants.bakedGIRayDebugChannel  = (uint32_t)m_BakedGIRayDebugChannel;
     m_FrameConstants.bakedGIRayDebugLength   = m_BakedGIRayDebugLength;
     // Cached by the last dump (BakedGI::GetRayDebugKnownInvalid). True is the
@@ -1786,7 +1802,7 @@ void Application::Render()
     if (!usePathTracingFrame && m_FrameConstants.bakedGIMode != 0 &&
         m_FrameConstants.bakedGIValid != 0 &&
         (m_BakedGIDebugView != 0 || m_FrameConstants.bakedGILeakDebug != 0))
-        m_Renderer.DrawBakedGIProbeDebug(m_FrameConstants, m_OutputWidth, m_OutputHeight);
+        m_Renderer.DrawBakedGIProbeDebug(&m_Model, m_FrameConstants, m_OutputWidth, m_OutputHeight);
 
     // DDGI debug overlay — same post-composite slot as the probe overlay above.
     if (!usePathTracingFrame && m_FrameConstants.ddgiMode != 0 &&
@@ -2416,7 +2432,8 @@ void Application::RenderImGui()
                                       "delta source and prints the 64-ray ranking and a self-check\n"
                                       "that compares the re-trace with the stored record.\n"
                                       "The Ray Fan debug view draws the same probe, so the picture and\n"
-                                      "the text always describe one probe.");
+                                      "the text always describe one probe.\n"
+                                      "Classify Rays draws this probe's 32 validation rays live.");
 
                 // --- WHICH BAKED TABLE the next dump replays ---
                 // Two entries, and the index IS BakedGI::RayDebugSource, so the
@@ -2612,7 +2629,7 @@ void Application::RenderImGui()
                 // nothing: 3 was the Sky Visibility view, retired with its
                 // SkyVisSH data source (2026-11-06), and 4 was never a view.
                 // The shader, the renderer and every `m_BakedGIDebugView == N`
-                // test below name a view by number, so the numbers 5..11 must
+                // test below name a view by number, so the numbers 5..12 must
                 // not move down to fill the gap.
                 struct ProbeViewEntry { const char* label; int view; };
                 static constexpr ProbeViewEntry kProbeViews[] = {
@@ -2627,6 +2644,7 @@ void Application::RenderImGui()
                     { "Photon Map",            10 },
                     { "Chebyshev Visibility",  11 },
                     { "Active Region",         12 },
+                    { "Classify Rays",         13 },
                 };
                 constexpr int kProbeViewCount = (int)IM_ARRAYSIZE(kProbeViews);
 
@@ -2666,6 +2684,8 @@ void Application::RenderImGui()
                                       "Red = dead backface.\n"
                                       "Active Region: the same cubes. Orange (slightly larger) marks the probes\n"
                                       "inside the radius around the camera. The rest keep the Placement colours.\n"
+                                      "A red cube inside the radius has a valid face neighbour whose irradiance\n"
+                                      "differs by the gap ratio (default 20:1). The check runs only on in-radius probes.\n"
                                       "Frustum also requires the camera frustum expanded by 1.5 spacings.\n"
                                       "Lit Irradiance: SH ball per probe — each sphere point evaluates the probe's lit SH9 at its own normal (directional structure of the baked+lit field).\n"
                                       "Lit Sky / Lit Sun Source: same ball reading the update-pass SPLIT buffers —\n"
@@ -2712,7 +2732,11 @@ void Application::RenderImGui()
                                       "inverted vs Adria's 3x ramp on purpose), Variance (bright = the mixed-depth texels\n"
                                       "that soften the rejection — the penumbra signal), Chebyshev at 1x spacing (the\n"
                                       "weight a receiver one spacing away would get: the leak-hunting channel — a\n"
-                                      "corner-band or seam artifact reads as an unexpected bright direction).");
+                                      "corner-band or seam artifact reads as an unexpected bright direction).\n"
+                                      "Classify Rays: the 32 validation rays of ONE probe (the Ray Debug Probe above).\n"
+                                      "RED = backface hit (normal points along the ray). GREEN = miss or frontface.\n"
+                                      "DEAD_BACKFACE when at least 8 of the 32 rays are red. Live retrace, no dump.\n"
+                                      "X-RAY: this view skips the depth test.");
 
                 if (m_BakedGIDebugView == 12)
                 {
@@ -2721,6 +2745,25 @@ void Application::RenderImGui()
                     if (ImGui::IsItemHovered())
                         ImGui::SetTooltip("The radius and the Frustum checkbox sit above, next to\n"
                                           "\"Rebake Probe\".");
+                    ImGui::SetNextItemWidth(180.f);
+                    ImGui::SliderFloat("Gap Ratio", &m_BakedGIIrradianceGapRatio, 2.0f, 100.0f, "%.0f:1");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Active Region paints an in-radius probe red when a valid\n"
+                                          "face neighbour's irradiance differs by at least this ratio.\n"
+                                          "Irradiance is lit SH9 DC plus this probe's own sky ambient.");
+                    if (m_BakedGIIrradianceGapRatio < 2.0f)
+                        m_BakedGIIrradianceGapRatio = 2.0f;
+                }
+
+                if (m_BakedGIDebugView == 13)
+                {
+                    ImGui::Text("Probe %d: red = backface hit, green = miss or frontface",
+                                std::max(0, m_RayDebugProbeIndex));
+                    ImGui::TextDisabled("DEAD_BACKFACE when at least 8 of the 32 rays are red");
+                    ImGui::SliderFloat("Ray Length (spacings)", &m_BakedGIRayDebugLength, 0.5f, 32.0f, "%.1f");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Length cap in probe spacings. A hit shorter than the cap draws\n"
+                                          "at its true distance. A longer hit and a miss draw at the cap.");
                 }
 
                 if (m_BakedGIDebugView == 11)

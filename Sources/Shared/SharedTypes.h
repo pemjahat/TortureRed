@@ -586,6 +586,11 @@ struct FrameConstants {
     // UAV of the 16x9 sky ambient matrix. The sky pass writes it after the
     // SH9 projection. 0 is a legal descriptor. APPENDED: 1232, sizeof 1236.
     uint  skyMatrixUAVIdx;
+
+    // Active Region irradiance-gap ratio. A camera-region probe whose valid
+    // face neighbour differs by at least this factor is painted red.
+    // APPENDED: 1236, sizeof 1240.
+    float bakedGIIrradianceGapRatio;
 };
 
 // Root constants (compute slot 12 / b2) for the BakedGI bake dispatches.

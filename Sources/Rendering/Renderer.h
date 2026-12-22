@@ -134,7 +134,7 @@ public:
     void DispatchBakedGIUpdateOn(ID3D12GraphicsCommandList* list, const FrameConstants& frame,
                                  const LightConstants& sun, float giHour,
                                  uint32_t singleProbeIndex = BakedGI::kSingleProbeNone);
-    void DrawBakedGIProbeDebug(const FrameConstants& frame, uint32_t outputWidth, uint32_t outputHeight);
+    void DrawBakedGIProbeDebug(class Model* model, const FrameConstants& frame, uint32_t outputWidth, uint32_t outputHeight);
     BakedGI& GetBakedGI() { return m_BakedGI; }
 
     // DDGI (indirect method 3) — a runtime octahedral irradiance probe volume.

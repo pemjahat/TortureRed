@@ -178,6 +178,12 @@ public:
     // Vertices for each instance: kCubeTris in BakedGI_Debug.hlsl (12 triangles).
     static constexpr uint32_t kCageVertsPerInstance = 36u;
 
+    // ---- Classify Rays (bakedGIDebugView == 13) ----
+    // One thin box for each of the 32 classification rays. Must match
+    // BAKED_GI_CLASSIFY_RAYS (BakedGI.hlsli) and BAKED_GI_DEBUG_CLASSIFY
+    // (BakedGI_Debug.hlsl).
+    static constexpr uint32_t kClassifyRayInstances = 32u;
+
     void CreatePipelines(ID3D12Device* device, ID3D12RootSignature* rootSignature);
 
     // Records the full bake (grid setup, buffer (re)creation, series

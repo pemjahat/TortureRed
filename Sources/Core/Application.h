@@ -94,9 +94,12 @@ private:
                                          // 4 unused, 5 lit sky source, 6 lit sun source,
                                          // 7 ray fan, 8 Efb contribution, 9 cage trace,
                                          // 10 photon map, 11 Chebyshev visibility (moment-map balls),
-                                         // 12 active region (placement cubes, orange = camera selection)
+                                         // 12 active region (placement cubes, orange = camera selection,
+                                         //    red = in-radius irradiance gap to a face neighbour),
+                                         // 13 classify rays (32 validation rays of Ray Debug Probe)
     float m_BakedGIActiveRadius = 3.0f;  // Active Region (view 12) sphere radius, metres
     bool  m_BakedGIActiveFrustum = false; // Also require the expanded camera frustum
+    float m_BakedGIIrradianceGapRatio = 20.0f; // Active Region: neighbour DC gap that paints red
     float m_BakedGIDebugScale   = 1.0f;  // Lit-ball gain (DC-normalized shading multiplier)
     int   m_BakedGIEfbIter      = 2;     // Efb contribution (view 8) bake term, 0-based: 0 = term 1 (no feedback ->
                                          // black), 1 = term 2, 2 = term 3 (the last, converged term). The UI shows
