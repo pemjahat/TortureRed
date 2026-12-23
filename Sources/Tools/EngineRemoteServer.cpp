@@ -19,6 +19,17 @@ EngineRemoteServer::~EngineRemoteServer()
     Stop();
 }
 
+void EngineRemoteServer::CloseSocketLocked(uintptr_t& handle)
+{
+    if (handle == kInvalid)
+        return;
+
+    SOCKET sock = AsSocket(handle);
+    shutdown(sock, SD_BOTH);
+    closesocket(sock);
+    handle = kInvalid;
+}
+
 bool EngineRemoteServer::Start(uint16_t port, EngineCommandQueue* queue)
 {
     if (m_Running.load() || !queue)
@@ -58,6 +69,7 @@ bool EngineRemoteServer::Start(uint16_t port, EngineCommandQueue* queue)
     m_Queue = queue;
     m_Port = port;
     m_ListenSocket = (uintptr_t)listenSock;
+    m_ClientSocket = kInvalid;
     m_Stop.store(false);
     m_Running.store(true);
     m_Thread = std::thread(&EngineRemoteServer::ThreadMain, this);
@@ -71,10 +83,10 @@ void EngineRemoteServer::Stop()
         return;
 
     m_Stop.store(true);
-    if (m_ListenSocket != kInvalid)
     {
-        closesocket(AsSocket(m_ListenSocket));
-        m_ListenSocket = kInvalid;
+        std::lock_guard<std::mutex> lock(m_SocketMutex);
+        CloseSocketLocked(m_ListenSocket);
+        CloseSocketLocked(m_ClientSocket);
     }
     if (m_Thread.joinable())
         m_Thread.join();
@@ -86,7 +98,11 @@ void EngineRemoteServer::ThreadMain()
 {
     while (!m_Stop.load())
     {
-        SOCKET listenSock = AsSocket(m_ListenSocket);
+        SOCKET listenSock = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> lock(m_SocketMutex);
+            listenSock = AsSocket(m_ListenSocket);
+        }
         if (listenSock == INVALID_SOCKET)
             break;
 
@@ -102,8 +118,17 @@ void EngineRemoteServer::ThreadMain()
         SOCKET client = accept(listenSock, nullptr, nullptr);
         if (client == INVALID_SOCKET)
             continue;
+
+        {
+            std::lock_guard<std::mutex> lock(m_SocketMutex);
+            m_ClientSocket = (uintptr_t)client;
+        }
         ServeClient((uintptr_t)client);
-        closesocket(client);
+        {
+            std::lock_guard<std::mutex> lock(m_SocketMutex);
+            if (m_ClientSocket == (uintptr_t)client)
+                CloseSocketLocked(m_ClientSocket);
+        }
     }
 }
 
@@ -114,6 +139,17 @@ void EngineRemoteServer::ServeClient(uintptr_t clientHandle)
     char chunk[4096];
     while (!m_Stop.load())
     {
+        fd_set readSet;
+        FD_ZERO(&readSet);
+        FD_SET(client, &readSet);
+        timeval tv = {};
+        tv.tv_usec = 200000;
+        const int ready = select(0, &readSet, nullptr, nullptr, &tv);
+        if (ready == 0)
+            continue;
+        if (ready < 0)
+            break;
+
         const int n = recv(client, chunk, sizeof(chunk), 0);
         if (n <= 0)
             break;

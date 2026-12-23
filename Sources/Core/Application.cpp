@@ -1908,11 +1908,11 @@ void Application::Render()
         s_FullMs += std::chrono::duration<double, std::milli>(mtT2 - mtT0).count();
         if (++s_Frames % 60u == 0u)
         {
-            std::cout << "[MT-Research] frame recording: " << (s_RecMs / 60.0)
-                      << " ms avg | full frame (record+execute+present+GPU wait): "
-                      << (s_FullMs / 60.0) << " ms avg"
-                      << (m_MultithreadedRecording ? "  [MT recording ON]" : "  [ST]")
-                      << std::endl;
+            // std::cout << "[MT-Research] frame recording: " << (s_RecMs / 60.0)
+            //           << " ms avg | full frame (record+execute+present+GPU wait): "
+            //           << (s_FullMs / 60.0) << " ms avg"
+            //           << (m_MultithreadedRecording ? "  [MT recording ON]" : "  [ST]")
+            //           << std::endl;
             s_RecMs = s_FullMs = 0.0;
         }
     }

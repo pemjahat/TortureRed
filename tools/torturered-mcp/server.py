@@ -39,6 +39,24 @@ def get_camera() -> dict:
     """Return the live TortureRed camera pose: position, yaw, pitch, look direction, and FOV."""
     return _call("get_camera")
 
+
+@mcp.tool()
+def get_gi_probe_grid() -> dict:
+    """Return the live BakedGI probe grid: spacing, dimensions, origin, probe count, and offset limit."""
+    return _call("get_gi_probe_grid")
+
+
+@mcp.tool()
+def get_gi_probes_near_camera(radius_m: float = 0.0, max_count: int = 32) -> dict:
+    """Return GI probe indexes near the camera, with offsets, world positions, cells, and validity.
+
+    Pass radius_m <= 0 to use the live Active Radius. max_count is clamped to 1..256.
+    """
+    params: dict = {"max_count": max_count}
+    if radius_m > 0.0:
+        params["radius_m"] = radius_m
+    return _call("get_gi_probes_near_camera", params)
+
 #step 3: run mcp server - hand over to SDK
 if __name__ == "__main__":
     mcp.run(transport="stdio")

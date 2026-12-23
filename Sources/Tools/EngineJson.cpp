@@ -167,4 +167,45 @@ std::string FloatArray3(float x, float y, float z)
     std::snprintf(buf, sizeof(buf), "[%.6f,%.6f,%.6f]", x, y, z);
     return buf;
 }
+
+bool FindNumberParam(const std::string& paramsJson, const char* key, double& out)
+{
+    if (paramsJson.empty() || key == nullptr)
+        return false;
+
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    const int needed = jsmn_parse(&parser, paramsJson.c_str(), paramsJson.size(), nullptr, 0);
+    if (needed <= 0)
+        return false;
+
+    std::vector<jsmntok_t> tokens((size_t)needed);
+    jsmn_init(&parser);
+    const int count = jsmn_parse(&parser, paramsJson.c_str(), paramsJson.size(), tokens.data(), (unsigned)tokens.size());
+    if (count <= 0 || tokens[0].type != JSMN_OBJECT)
+        return false;
+
+    int i = 1;
+    while (i < count)
+    {
+        if (tokens[i].type != JSMN_STRING || i + 1 >= count)
+            return false;
+        const jsmntok_t& keyTok = tokens[i];
+        const jsmntok_t& valTok = tokens[i + 1];
+        if (TokenEquals(paramsJson, keyTok, key))
+        {
+            if (valTok.type != JSMN_PRIMITIVE)
+                return false;
+            const std::string n = TokenString(paramsJson, valTok);
+            char* end = nullptr;
+            const double v = std::strtod(n.c_str(), &end);
+            if (end == n.c_str())
+                return false;
+            out = v;
+            return true;
+        }
+        i = SkipToken(tokens, i + 1);
+    }
+    return false;
+}
 }

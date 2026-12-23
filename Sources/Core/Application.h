@@ -26,6 +26,9 @@ public:
     void Run();
     void ConfigureRemote(int argc, char** argv);
     const Camera& GetCamera() const { return m_Camera; }
+    Renderer& GetRenderer() { return m_Renderer; }
+    const Renderer& GetRenderer() const { return m_Renderer; }
+    float GetBakedGIActiveRadius() const { return m_BakedGIActiveRadius; }
 
 private:
     void Initialize();

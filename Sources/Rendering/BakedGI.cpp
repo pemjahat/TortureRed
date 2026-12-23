@@ -2504,71 +2504,87 @@ bool ProbeInsideExpandedFrustum(const DirectX::XMFLOAT3& world, const BakedGI::P
 
 } // namespace
 
-uint32_t BakedGI::SelectProbesInRegion(const ProbeRegionQuery& query)
+uint32_t BakedGI::QueryProbesInRegion(const ProbeRegionQuery& query, uint32_t maxCount,
+                                     std::vector<ProbeRegionHit>& out) const
 {
-    std::vector<uint32_t> next;
+    out.clear();
     const bool finite = std::isfinite(query.center.x) && std::isfinite(query.center.y) &&
                         std::isfinite(query.center.z) && std::isfinite(query.radius);
-    if (finite && query.radius > 0.0f && m_ProbeCount != 0u && m_Spacing > 0.0f &&
-        m_DimX != 0u && m_DimY != 0u && m_DimZ != 0u)
+    if (!finite || query.radius <= 0.0f || maxCount == 0u ||
+        m_ProbeCount == 0u || m_Spacing <= 0.0f ||
+        m_DimX == 0u || m_DimY == 0u || m_DimZ == 0u)
+        return 0u;
+
+    const float r = query.radius;
+    const float pad = m_Spacing; // one cell, so a 0.45-spacing offset cannot fall outside the walk
+    const int x0 = std::max(0, (int)std::floor((query.center.x - r - pad - m_GridMin.x) / m_Spacing));
+    const int y0 = std::max(0, (int)std::floor((query.center.y - r - pad - m_GridMin.y) / m_Spacing));
+    const int z0 = std::max(0, (int)std::floor((query.center.z - r - pad - m_GridMin.z) / m_Spacing));
+    const int x1 = std::min((int)m_DimX - 1, (int)std::ceil((query.center.x + r + pad - m_GridMin.x) / m_Spacing));
+    const int y1 = std::min((int)m_DimY - 1, (int)std::ceil((query.center.y + r + pad - m_GridMin.y) / m_Spacing));
+    const int z1 = std::min((int)m_DimZ - 1, (int)std::ceil((query.center.z + r + pad - m_GridMin.z) / m_Spacing));
+
+    const bool frustum = query.useFrustum &&
+                         std::isfinite(query.tanHalfFovX) && std::isfinite(query.tanHalfFovY) &&
+                         query.tanHalfFovX > 0.0f && query.tanHalfFovY > 0.0f;
+
+    const float r2 = r * r;
+    for (int z = z0; z <= z1; ++z)
     {
-        const float r = query.radius;
-        const float pad = m_Spacing; // one cell, so a 0.45-spacing offset cannot fall outside the walk
-        const int x0 = std::max(0, (int)std::floor((query.center.x - r - pad - m_GridMin.x) / m_Spacing));
-        const int y0 = std::max(0, (int)std::floor((query.center.y - r - pad - m_GridMin.y) / m_Spacing));
-        const int z0 = std::max(0, (int)std::floor((query.center.z - r - pad - m_GridMin.z) / m_Spacing));
-        const int x1 = std::min((int)m_DimX - 1, (int)std::ceil((query.center.x + r + pad - m_GridMin.x) / m_Spacing));
-        const int y1 = std::min((int)m_DimY - 1, (int)std::ceil((query.center.y + r + pad - m_GridMin.y) / m_Spacing));
-        const int z1 = std::min((int)m_DimZ - 1, (int)std::ceil((query.center.z + r + pad - m_GridMin.z) / m_Spacing));
-
-        const bool frustum = query.useFrustum &&
-                             std::isfinite(query.tanHalfFovX) && std::isfinite(query.tanHalfFovY) &&
-                             query.tanHalfFovX > 0.0f && query.tanHalfFovY > 0.0f;
-
-        std::vector<std::pair<float, uint32_t>> hits;
-        const float r2 = r * r;
-        for (int z = z0; z <= z1; ++z)
+        for (int y = y0; y <= y1; ++y)
         {
-            for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x)
             {
-                for (int x = x0; x <= x1; ++x)
+                const uint32_t probe = ((uint32_t)z * m_DimY + (uint32_t)y) * m_DimX + (uint32_t)x;
+                if (probe >= m_ProbeCount)
+                    continue;
+                DirectX::XMFLOAT3 pos = {
+                    m_GridMin.x + (float)x * m_Spacing,
+                    m_GridMin.y + (float)y * m_Spacing,
+                    m_GridMin.z + (float)z * m_Spacing };
+                if (probe < m_ProbeOffsetsCPU.size())
                 {
-                    const uint32_t probe = ((uint32_t)z * m_DimY + (uint32_t)y) * m_DimX + (uint32_t)x;
-                    if (probe >= m_ProbeCount)
-                        continue;
-                    DirectX::XMFLOAT3 pos = {
-                        m_GridMin.x + (float)x * m_Spacing,
-                        m_GridMin.y + (float)y * m_Spacing,
-                        m_GridMin.z + (float)z * m_Spacing };
-                    if (probe < m_ProbeOffsetsCPU.size())
-                    {
-                        pos.x += m_ProbeOffsetsCPU[probe].x;
-                        pos.y += m_ProbeOffsetsCPU[probe].y;
-                        pos.z += m_ProbeOffsetsCPU[probe].z;
-                    }
-                    const float dx = pos.x - query.center.x;
-                    const float dy = pos.y - query.center.y;
-                    const float dz = pos.z - query.center.z;
-                    const float d2 = dx * dx + dy * dy + dz * dz;
-                    if (d2 > r2)
-                        continue;
-                    if (frustum && !ProbeInsideExpandedFrustum(pos, query))
-                        continue;
-                    hits.emplace_back(d2, probe);
+                    pos.x += m_ProbeOffsetsCPU[probe].x;
+                    pos.y += m_ProbeOffsetsCPU[probe].y;
+                    pos.z += m_ProbeOffsetsCPU[probe].z;
                 }
+                const float dx = pos.x - query.center.x;
+                const float dy = pos.y - query.center.y;
+                const float dz = pos.z - query.center.z;
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 > r2)
+                    continue;
+                if (frustum && !ProbeInsideExpandedFrustum(pos, query))
+                    continue;
+                out.push_back({ probe, d2 });
             }
         }
-
-        if (hits.size() > kMaxActiveProbes)
-        {
-            std::nth_element(hits.begin(), hits.begin() + kMaxActiveProbes, hits.end());
-            hits.resize(kMaxActiveProbes);
-        }
-        next.reserve(hits.size());
-        for (const std::pair<float, uint32_t>& h : hits)
-            next.push_back(h.second);
-        std::sort(next.begin(), next.end());
     }
+
+    const auto nearer = [](const ProbeRegionHit& a, const ProbeRegionHit& b)
+    {
+        return a.distanceSq < b.distanceSq ||
+               (a.distanceSq == b.distanceSq && a.index < b.index);
+    };
+    if (out.size() > maxCount)
+    {
+        std::nth_element(out.begin(), out.begin() + maxCount, out.end(), nearer);
+        out.resize(maxCount);
+    }
+    std::sort(out.begin(), out.end(), nearer);
+    return (uint32_t)out.size();
+}
+
+uint32_t BakedGI::SelectProbesInRegion(const ProbeRegionQuery& query)
+{
+    std::vector<ProbeRegionHit> hits;
+    QueryProbesInRegion(query, kMaxActiveProbes, hits);
+
+    std::vector<uint32_t> next;
+    next.reserve(hits.size());
+    for (const ProbeRegionHit& hit : hits)
+        next.push_back(hit.index);
+    std::sort(next.begin(), next.end());
 
     if (next != m_ActiveProbesCPU)
     {
@@ -2608,62 +2624,18 @@ void BakedGI::ClearProbeIndexLabels()
 
 uint32_t BakedGI::CollectProbeIndexLabels(const DirectX::XMFLOAT3& center, float radius)
 {
+    ProbeRegionQuery query = {};
+    query.center = center;
+    query.radius = radius;
+
+    std::vector<ProbeRegionHit> hits;
+    QueryProbesInRegion(query, kMaxProbeIndexLabels, hits);
+
     std::vector<uint32_t> next;
-    const bool finite = std::isfinite(center.x) && std::isfinite(center.y) &&
-                        std::isfinite(center.z) && std::isfinite(radius);
-    if (finite && radius > 0.0f && m_ProbeCount != 0u && m_Spacing > 0.0f &&
-        m_DimX != 0u && m_DimY != 0u && m_DimZ != 0u)
-    {
-        const float pad = m_Spacing;
-        const int x0 = std::max(0, (int)std::floor((center.x - radius - pad - m_GridMin.x) / m_Spacing));
-        const int y0 = std::max(0, (int)std::floor((center.y - radius - pad - m_GridMin.y) / m_Spacing));
-        const int z0 = std::max(0, (int)std::floor((center.z - radius - pad - m_GridMin.z) / m_Spacing));
-        const int x1 = std::min((int)m_DimX - 1, (int)std::ceil((center.x + radius + pad - m_GridMin.x) / m_Spacing));
-        const int y1 = std::min((int)m_DimY - 1, (int)std::ceil((center.y + radius + pad - m_GridMin.y) / m_Spacing));
-        const int z1 = std::min((int)m_DimZ - 1, (int)std::ceil((center.z + radius + pad - m_GridMin.z) / m_Spacing));
-
-        std::vector<std::pair<float, uint32_t>> hits;
-        const float r2 = radius * radius;
-        for (int z = z0; z <= z1; ++z)
-        {
-            for (int y = y0; y <= y1; ++y)
-            {
-                for (int x = x0; x <= x1; ++x)
-                {
-                    const uint32_t probe = ((uint32_t)z * m_DimY + (uint32_t)y) * m_DimX + (uint32_t)x;
-                    if (probe >= m_ProbeCount)
-                        continue;
-                    DirectX::XMFLOAT3 pos = {
-                        m_GridMin.x + (float)x * m_Spacing,
-                        m_GridMin.y + (float)y * m_Spacing,
-                        m_GridMin.z + (float)z * m_Spacing };
-                    if (probe < m_ProbeOffsetsCPU.size())
-                    {
-                        pos.x += m_ProbeOffsetsCPU[probe].x;
-                        pos.y += m_ProbeOffsetsCPU[probe].y;
-                        pos.z += m_ProbeOffsetsCPU[probe].z;
-                    }
-                    const float dx = pos.x - center.x;
-                    const float dy = pos.y - center.y;
-                    const float dz = pos.z - center.z;
-                    const float d2 = dx * dx + dy * dy + dz * dz;
-                    if (d2 > r2)
-                        continue;
-                    hits.emplace_back(d2, probe);
-                }
-            }
-        }
-
-        if (hits.size() > kMaxProbeIndexLabels)
-        {
-            std::nth_element(hits.begin(), hits.begin() + kMaxProbeIndexLabels, hits.end());
-            hits.resize(kMaxProbeIndexLabels);
-        }
-        next.reserve(hits.size());
-        for (const std::pair<float, uint32_t>& h : hits)
-            next.push_back(h.second);
-        std::sort(next.begin(), next.end());
-    }
+    next.reserve(hits.size());
+    for (const ProbeRegionHit& hit : hits)
+        next.push_back(hit.index);
+    std::sort(next.begin(), next.end());
 
     if (next != m_ProbeIndexLabelsCPU)
     {
@@ -2671,6 +2643,48 @@ uint32_t BakedGI::CollectProbeIndexLabels(const DirectX::XMFLOAT3& center, float
         m_ProbeIndexLabelsDirty = true;
     }
     return (uint32_t)m_ProbeIndexLabelsCPU.size();
+}
+
+uint32_t BakedGI::QueryProbesNearPoint(const DirectX::XMFLOAT3& point, float radius,
+                                       uint32_t maxCount, std::vector<NearbyProbe>& out) const
+{
+    out.clear();
+    if (!m_Valid)
+        return 0u;
+
+    ProbeRegionQuery query = {};
+    query.center = point;
+    query.radius = radius;
+
+    std::vector<ProbeRegionHit> hits;
+    QueryProbesInRegion(query, maxCount, hits);
+
+    uint32_t* meta = nullptr;
+    const bool haveMeta = m_MetaReadback &&
+        SUCCEEDED(m_MetaReadback->Map(0, nullptr, reinterpret_cast<void**>(&meta)));
+
+    const uint32_t layerSize = m_DimX * m_DimY;
+    out.reserve(hits.size());
+    for (const ProbeRegionHit& hit : hits)
+    {
+        NearbyProbe row;
+        row.index = hit.index;
+        row.cellX = row.index % m_DimX;
+        row.cellY = (row.index / m_DimX) % m_DimY;
+        row.cellZ = row.index / layerSize;
+        row.offset = GetProbeOffset(row.index);
+        row.world = {
+            m_GridMin.x + (float)row.cellX * m_Spacing + row.offset.x,
+            m_GridMin.y + (float)row.cellY * m_Spacing + row.offset.y,
+            m_GridMin.z + (float)row.cellZ * m_Spacing + row.offset.z };
+        row.distance = std::sqrt(hit.distanceSq);
+        row.valid = haveMeta && row.index < m_ProbeCount && ((meta[row.index] & 0x1u) != 0u);
+        out.push_back(row);
+    }
+
+    if (haveMeta)
+        m_MetaReadback->Unmap(0, nullptr);
+    return (uint32_t)out.size();
 }
 
 uint32_t BakedGI::GetProbeIndexLabelSRVIndex() const

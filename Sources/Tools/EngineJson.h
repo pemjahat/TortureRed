@@ -23,4 +23,5 @@ namespace EngineJson
     std::string OkResponse(const std::string& id, const std::string& resultJson, const std::string& traceId);
     std::string ErrorResponse(const std::string& id, const std::string& code, const std::string& message, const std::string& traceId);
     std::string FloatArray3(float x, float y, float z);
+    bool FindNumberParam(const std::string& paramsJson, const char* key, double& out);
 }

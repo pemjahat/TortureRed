@@ -2,7 +2,7 @@
   "mcpServers": {
     "torturered": {
       "command": "python",
-      "args": ["D:\\TortureRed\\tools\\torturered-mcp\\server.py"],
+      "args": ["-u", "D:\\TortureRed\\tools\\torturered-mcp\\server.py"],
       "env": {
         "TORTURERED_MCP_HOST": "127.0.0.1",
         "TORTURERED_MCP_PORT": "47100"

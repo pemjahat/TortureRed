@@ -273,6 +273,18 @@ public:
         float frustumMargin = 0.0f; // world units
     };
 
+    struct ProbeRegionHit
+    {
+        uint32_t index = 0;
+        float    distanceSq = 0.0f;
+    };
+
+    // Closest probes matching `query`, nearest first. Writes at most maxCount
+    // hits. Does not touch the Active Region list or the Placement label list.
+    // A non-finite centre or radius, a radius <= 0, or maxCount == 0 writes 0 hits.
+    uint32_t          QueryProbesInRegion(const ProbeRegionQuery& query, uint32_t maxCount,
+                                          std::vector<ProbeRegionHit>& out) const;
+
     // Rebuilds the sorted probe-index list. Returns the count kept.
     // A non-finite centre or radius, or a radius <= 0, clears the list.
     uint32_t          SelectProbesInRegion(const ProbeRegionQuery& query);
@@ -293,6 +305,26 @@ public:
                                              D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
                                              uint32_t dataUAVIdx, uint32_t glyphSRVIdx, float fontSize,
                                              uint32_t backbufferWidth, uint32_t backbufferHeight);
+
+    // One nearby-probe row for MCP and other CPU readers. Does not touch the
+    // Placement label list.
+    struct NearbyProbe
+    {
+        uint32_t          index = 0;
+        uint32_t          cellX = 0;
+        uint32_t          cellY = 0;
+        uint32_t          cellZ = 0;
+        DirectX::XMFLOAT3 offset = { 0.0f, 0.0f, 0.0f };
+        DirectX::XMFLOAT3 world  = { 0.0f, 0.0f, 0.0f };
+        float             distance = 0.0f;
+        bool              valid = false;
+    };
+
+    // Closest probes inside `radius` of `point`, valid and dead, nearest first.
+    // Writes at most maxCount rows. Returns how many it wrote. A non-finite
+    // point or radius, a radius <= 0, or maxCount == 0 writes 0 rows.
+    uint32_t          QueryProbesNearPoint(const DirectX::XMFLOAT3& point, float radius,
+                                           uint32_t maxCount, std::vector<NearbyProbe>& out) const;
 
     // CPU shadow. RecordProbeOffsetUpload copies it to the GPU buffer.
     // Returns false when probe is out of range, no buffer exists, or a
