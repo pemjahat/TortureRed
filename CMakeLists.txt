@@ -276,6 +276,7 @@ target_link_libraries(${PROJECT_NAME}
     NRI
     microprofile
     meshoptimizer
+    ws2_32
 )
 
 # Create hardlinks for DLLs to Bin directory (symlinks require admin privileges on Windows)

@@ -17,6 +17,10 @@ public:
     // Get view matrix
     DirectX::XMMATRIX GetViewMatrix() const;
     DirectX::XMFLOAT3 GetPosition() const { return m_Position; }
+    DirectX::XMFLOAT3 GetLookDirection() const { return m_LookDirection; }
+    float GetYaw() const { return m_Yaw; }
+    float GetPitch() const { return m_Pitch; }
+    float GetFovY() const { return m_FovY; }
 
     // Projection matrix
     void SetProjectionParameters(float fovY, float aspectRatio, float nearZ, float farZ);

@@ -5,7 +5,10 @@
 #include <DirectXCollision.h>
 #include <cstdio>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include "Core/TaskScheduler.h"
+#include "Tools/EngineRemoteHandlers.h"
 #include "Rendering/BakedGI.h"
 
 const char* WINDOW_TITLE = "TortureRed";
@@ -24,6 +27,23 @@ Application::Application()
 Application::~Application()
 {
     Shutdown();
+}
+
+void Application::ConfigureRemote(int argc, char** argv)
+{
+    for (int i = 1; i < argc; ++i)
+    {
+        if (std::strcmp(argv[i], "-no-mcp") == 0)
+        {
+            m_McpEnabled = false;
+        }
+        else if (std::strcmp(argv[i], "-mcp-port") == 0 && i + 1 < argc)
+        {
+            const int port = std::atoi(argv[++i]);
+            if (port > 0 && port <= 65535)
+                m_McpPort = (uint16_t)port;
+        }
+    }
 }
 
 void Application::Run()
@@ -307,6 +327,12 @@ void Application::Initialize()
     DirectX::XMStoreFloat4x4(&m_LastViewInverse, m_Camera.GetInvViewMatrix());
     m_LastCameraPos = { m_Camera.GetPosition().x, m_Camera.GetPosition().y, m_Camera.GetPosition().z, 1.0f };
 
+    if (m_McpEnabled)
+    {
+        if (!m_EngineServer.Start(m_McpPort, &m_EngineQueue))
+            std::cerr << "[MCP] server failed to start; camera discovery is unavailable" << std::endl;
+    }
+
     std::cout << "TortureRed application initialized successfully!" << std::endl;
 }
 
@@ -340,6 +366,9 @@ void Application::InitializeImGui()
 
 void Application::Shutdown()
 {
+    m_EngineQueue.BeginShutdown();
+    m_EngineServer.Stop();
+
     // Stop the research scheduler BEFORE the renderer: workers must never
     // hold a command list while the device tears down.
     TaskScheduler::Get().Shutdown();
@@ -470,6 +499,15 @@ BakedGI::ProbeRegionQuery MakeProbeRegionQuery(const Camera& camera, float radiu
 
 void Application::Update(float deltaTime)
 {
+    // Remote commands run on the main thread before camera integration, so a
+    // get_camera read observes a consistent pose for this frame.
+    if (m_EngineServer.IsRunning())
+    {
+        m_EngineQueue.Drain([this](const EngineJson::Request& request) {
+            return HandleEngineCommand(*this, request);
+        }, 8, 2);
+    }
+
     // Update camera (handles W, S, A, D movement)
     m_Camera.Update(deltaTime);
 

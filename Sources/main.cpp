@@ -26,6 +26,7 @@ int main(int argc, char* argv[])
     }
 
     Application app;
+    app.ConfigureRemote(argc, argv);
     app.Run();
     return 0;
 }

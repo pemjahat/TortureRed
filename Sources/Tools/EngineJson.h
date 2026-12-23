@@ -1,0 +1,26 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+// Minimal JSON helpers for the engine NDJSON protocol. Parsing uses jsmn.
+namespace EngineJson
+{
+    struct Request
+    {
+        std::string id;
+        std::string cmd;
+        std::string paramsJson;
+        std::string traceId;
+        uint32_t    timeoutMs = 5000;
+        bool        ok = false;
+        std::string error;
+    };
+
+    Request ParseRequest(const std::string& line);
+    std::string Escape(const std::string& s);
+    std::string OkResponse(const std::string& id, const std::string& resultJson, const std::string& traceId);
+    std::string ErrorResponse(const std::string& id, const std::string& code, const std::string& message, const std::string& traceId);
+    std::string FloatArray3(float x, float y, float z);
+}

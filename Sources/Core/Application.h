@@ -10,6 +10,8 @@
 
 
 #include "Graphics/Scene.h"
+#include "Tools/EngineCommandQueue.h"
+#include "Tools/EngineRemoteServer.h"
 
 class Application
 {
@@ -22,6 +24,8 @@ public:
     Scene m_Scene;
 
     void Run();
+    void ConfigureRemote(int argc, char** argv);
+    const Camera& GetCamera() const { return m_Camera; }
 
 private:
     void Initialize();
@@ -252,6 +256,10 @@ private:
     Renderer m_Renderer;
     Model m_Model;
     Camera m_Camera;
+    EngineCommandQueue  m_EngineQueue;
+    EngineRemoteServer  m_EngineServer;
+    bool                m_McpEnabled = true;
+    uint16_t            m_McpPort = 47100;
     DirectX::XMMATRIX m_ViewProj;
     DirectX::XMMATRIX m_LastViewMatrix;
     DirectX::XMFLOAT4X4 m_LastViewProj;

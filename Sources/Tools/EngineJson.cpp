@@ -1,0 +1,170 @@
+#include "pch.h"
+
+#include "EngineJson.h"
+
+#define JSMN_HEADER
+#include <jsmn.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace EngineJson
+{
+namespace
+{
+    bool TokenEquals(const std::string& json, const jsmntok_t& tok, const char* s)
+    {
+        if (tok.type != JSMN_STRING)
+            return false;
+        const int len = tok.end - tok.start;
+        return (int)strlen(s) == len && json.compare((size_t)tok.start, (size_t)len, s) == 0;
+    }
+
+    std::string TokenString(const std::string& json, const jsmntok_t& tok)
+    {
+        if (tok.type != JSMN_STRING && tok.type != JSMN_PRIMITIVE)
+            return {};
+        return json.substr((size_t)tok.start, (size_t)(tok.end - tok.start));
+    }
+
+    int SkipToken(const std::vector<jsmntok_t>& tokens, int i)
+    {
+        const int end = tokens[i].end;
+        const int type = tokens[i].type;
+        ++i;
+        if (type == JSMN_OBJECT || type == JSMN_ARRAY)
+        {
+            while (i < (int)tokens.size() && tokens[i].start < end)
+                ++i;
+        }
+        return i;
+    }
+}
+
+std::string Escape(const std::string& s)
+{
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s)
+    {
+        switch (c)
+        {
+        case '\"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20)
+            {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                out += buf;
+            }
+            else
+            {
+                out += (char)c;
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+Request ParseRequest(const std::string& line)
+{
+    Request req;
+    if (line.size() > 1024u * 1024u)
+    {
+        req.error = "request exceeds 1 MiB";
+        return req;
+    }
+
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    const int needed = jsmn_parse(&parser, line.c_str(), line.size(), nullptr, 0);
+    if (needed <= 0)
+    {
+        req.error = "line is not valid JSON";
+        return req;
+    }
+
+    std::vector<jsmntok_t> tokens((size_t)needed);
+    jsmn_init(&parser);
+    const int count = jsmn_parse(&parser, line.c_str(), line.size(), tokens.data(), (unsigned)tokens.size());
+    if (count <= 0 || tokens[0].type != JSMN_OBJECT)
+    {
+        req.error = "request must be a JSON object";
+        return req;
+    }
+
+    int i = 1;
+    while (i < count)
+    {
+        if (tokens[i].type != JSMN_STRING || i + 1 >= count)
+        {
+            req.error = "malformed object";
+            return req;
+        }
+        const jsmntok_t& key = tokens[i];
+        const jsmntok_t& val = tokens[i + 1];
+        if (TokenEquals(line, key, "id"))
+            req.id = TokenString(line, val);
+        else if (TokenEquals(line, key, "cmd"))
+            req.cmd = TokenString(line, val);
+        else if (TokenEquals(line, key, "trace_id"))
+            req.traceId = TokenString(line, val);
+        else if (TokenEquals(line, key, "timeout_ms"))
+        {
+            const std::string n = TokenString(line, val);
+            const long v = std::strtol(n.c_str(), nullptr, 10);
+            if (v > 0)
+                req.timeoutMs = (uint32_t)v;
+        }
+        else if (TokenEquals(line, key, "params"))
+        {
+            if (val.type == JSMN_OBJECT || val.type == JSMN_ARRAY)
+                req.paramsJson = line.substr((size_t)val.start, (size_t)(val.end - val.start));
+        }
+        i = SkipToken(tokens, i + 1);
+    }
+
+    if (req.cmd.empty())
+    {
+        req.error = "missing cmd";
+        return req;
+    }
+    req.ok = true;
+    return req;
+}
+
+std::string OkResponse(const std::string& id, const std::string& resultJson, const std::string& traceId)
+{
+    std::string out = "{\"id\":\"" + Escape(id) + "\",\"ok\":true,\"result\":" + resultJson;
+    if (!traceId.empty())
+        out += ",\"trace_id\":\"" + Escape(traceId) + "\"";
+    out += "}";
+    return out;
+}
+
+std::string ErrorResponse(const std::string& id, const std::string& code, const std::string& message, const std::string& traceId)
+{
+    std::string out = "{\"id\":";
+    if (id.empty())
+        out += "null";
+    else
+        out += "\"" + Escape(id) + "\"";
+    out += ",\"ok\":false,\"error\":{\"code\":\"" + Escape(code) + "\",\"message\":\"" + Escape(message) + "\"}";
+    if (!traceId.empty())
+        out += ",\"trace_id\":\"" + Escape(traceId) + "\"";
+    out += "}";
+    return out;
+}
+
+std::string FloatArray3(float x, float y, float z)
+{
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "[%.6f,%.6f,%.6f]", x, y, z);
+    return buf;
+}
+}
