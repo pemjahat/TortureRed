@@ -281,6 +281,13 @@ private:
     bool m_PathVizJustClicked = false;
     bool m_PathVizEverCaptured = false;
 
+    // Screen picking — Shift+left-click stores one 3D surface.
+    bool m_PickPending = false;
+    bool m_LastPickMissed = false;
+    int  m_PickClickX = 0;
+    int  m_PickClickY = 0;
+    bool m_HasDisplayedFrame = false;
+
     // Anti-aliasing / post-processing mode (AA_MODE_NONE, AA_MODE_ACCUMULATION, AA_MODE_TAA)
     int   m_AntiAliasingMode = AA_MODE_TAA;
     float m_TaaUpsamplingFactor = 1.5f;

@@ -21,6 +21,7 @@
 #include "Sky.h"
 #include "BakedGI.h"
 #include "DDGI.h"
+#include "Picking.h"
 
 // Forward declarations to avoid circular dependencies
 struct GLTFVertex;
@@ -157,6 +158,15 @@ public:
     DDGI& GetDDGI() { return m_DDGI; }
     void CopyTextureToBackBuffer(const GPUTexture& texture);
     void DrawPathVizLines(const FrameConstants& frame);
+
+    // Screen picking — resolve one click on a synced GPU, then draw the marker.
+    void CreatePickingPipelines();
+    bool ResolvePick(const FrameConstants& displayedFrame,
+                     uint32_t pixelX, uint32_t pixelY);
+    void DispatchPickSphere(D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress);
+    void ClearPick();
+    const PickedSurface& GetPickedSurface() const { return m_Picking.GetSurface(); }
+    bool HasPickedSurface() const { return m_Picking.HasSurface(); }
 
     // Resource creation
     void CreateRootSignature();
@@ -465,6 +475,7 @@ private:
     DebugTextRenderer m_DebugTextRenderer; // GPU on-screen debug text/lines (task008)
 
     Sky m_Sky; // Hosek-Wilkie sky model
+    Picking m_Picking;
 
     // Prevent copying
     Renderer(const Renderer&) = delete;

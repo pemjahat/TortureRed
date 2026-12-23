@@ -519,6 +519,12 @@ bool Renderer::Initialize(HWND hwnd)
         return false;
     }
 
+    if (!m_Picking.CreateResources(m_Device.Get()))
+    {
+        std::cerr << "Failed to initialize picking resources" << std::endl;
+        return false;
+    }
+
     return true;
 }
 
@@ -924,6 +930,8 @@ void Renderer::CreatePipelineState()
         CreateRayTracingPipeline();
     }
 
+    m_Picking.CreatePipelines(m_Device.Get(), m_RootSignature.Get());
+
     std::cout << "Pipeline states created successfully" << std::endl;
 }
 
@@ -1087,6 +1095,39 @@ void Renderer::ExecuteGBufferPass(Model* model, const DirectX::BoundingFrustum& 
 void Renderer::CreateBakedGIPipelines()
 {
     m_BakedGI.CreatePipelines(m_Device.Get(), m_RootSignature.Get());
+}
+
+void Renderer::CreatePickingPipelines()
+{
+    m_Picking.CreatePipelines(m_Device.Get(), m_RootSignature.Get());
+}
+
+bool Renderer::ResolvePick(const FrameConstants& displayedFrame,
+                           uint32_t pixelX, uint32_t pixelY)
+{
+    memcpy(m_FrameCB.cpuPtr, &displayedFrame, sizeof(FrameConstants));
+
+    CHECK_HR(m_CommandAllocator->Reset(), "CommandAllocator Reset failed");
+    CHECK_HR(m_CommandList->Reset(m_CommandAllocator.Get(), nullptr), "CommandList Reset failed");
+
+    const bool recorded = m_Picking.Resolve(
+        m_Device.Get(), m_CommandList.Get(), m_RootSignature.Get(),
+        m_FrameCB.gpuAddress, m_GBufferPass.GetGBuffer(), pixelX, pixelY);
+    ExecuteCommandList();
+    if (!recorded)
+        return false;
+    return m_Picking.FinishResolve();
+}
+
+void Renderer::DispatchPickSphere(D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress)
+{
+    m_Picking.RecordSphere(m_CommandList.Get(), m_RootSignature.Get(),
+                           frameCBAddress, GetDebugRenderDataUAVIndex());
+}
+
+void Renderer::ClearPick()
+{
+    m_Picking.Clear();
 }
 
 bool Renderer::BakeGIProbes(Model* model, float spacing, BakedGI::ProbeOffsetBakeMode offsetMode)

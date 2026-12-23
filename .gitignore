@@ -44,6 +44,7 @@ _deps
 *.scc
 
 # Temporary files
+Temp/
 *.tmp
 *.temp
 *.swp

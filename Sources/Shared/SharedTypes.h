@@ -1456,4 +1456,39 @@ struct CullStatsParams {
     float StartY;                    // Top-left pixel Y
 };
 
+// Screen picking — one displayed-frame click resolved from the G-buffer.
+#define PICKING_SPHERE_SEGMENTS     32u
+
+struct PickingParams {
+    uint pixelX;
+    uint pixelY;
+    uint outUAVIdx;
+    uint _pad;
+};
+
+struct PickingSphereParams {
+    uint  dataUAVIdx;           // Debug text render-data UAV
+    float radius;
+    float centerX, centerY, centerZ;
+    uint  valid;
+    uint  _pad0;
+    uint  _pad1;
+};
+
+// 80 B, 16-byte aligned. Written by Picking.hlsl, read back on the CPU.
+struct PickingRecord {
+    uint   hit;
+    uint   pixelX;
+    uint   pixelY;
+    uint   _pad;
+    float3 worldPos;
+    float  pad0;
+    float3 worldNormal;
+    float  roughness;
+    float3 viewDir;
+    float  metallic;
+    float3 albedo;
+    float  pad1;
+};
+
 #endif // SHARED_TYPES_H

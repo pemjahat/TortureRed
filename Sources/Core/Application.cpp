@@ -384,6 +384,8 @@ void Application::Shutdown()
     // Shutdown microprofile
     MicroProfileShutdown();
 
+    m_Renderer.ClearPick();
+
     // Shutdown renderer (this will handle GPU cleanup)
     m_Renderer.Shutdown();
 
@@ -428,11 +430,25 @@ void Application::ProcessEvents()
             }
             else if (event.button.button == SDL_BUTTON_LEFT)
             {
-                if (!ImGui::GetIO().WantCaptureMouse)
+                if (!ImGui::GetIO().WantCaptureMouse && !m_RightMouseButtonHeld)
                 {
-                    m_FrameConstants.mouseSelectedPixelX = (uint32_t)event.button.x;
-                    m_FrameConstants.mouseSelectedPixelY = (uint32_t)event.button.y;
-                    m_PathVizJustClicked = true;
+                    const bool shiftHeld = (SDL_GetModState() & KMOD_SHIFT) != 0;
+                    if (shiftHeld)
+                    {
+                        const bool pathTracer = m_UsePathTracer && m_Renderer.IsRayTracingSupported();
+                        if (!pathTracer)
+                        {
+                            m_PickPending = true;
+                            m_PickClickX = event.button.x;
+                            m_PickClickY = event.button.y;
+                        }
+                    }
+                    else
+                    {
+                        m_FrameConstants.mouseSelectedPixelX = (uint32_t)event.button.x;
+                        m_FrameConstants.mouseSelectedPixelY = (uint32_t)event.button.y;
+                        m_PathVizJustClicked = true;
+                    }
                 }
             }
             break;
@@ -511,6 +527,43 @@ void Application::Update(float deltaTime)
         m_EngineQueue.Drain([this](const EngineJson::Request& request) {
             return HandleEngineCommand(*this, request);
         }, 8, 2);
+    }
+
+    // Resolve a queued Shift+click against the frame that is still on screen.
+    // This runs before camera integration and FrameConstants rebuild, so the
+    // live constants, G-buffer, and internal size still belong to that frame.
+    if (m_PickPending)
+    {
+        m_PickPending = false;
+        m_LastPickMissed = false;
+        const bool pathTracer = m_UsePathTracer && m_Renderer.IsRayTracingSupported();
+        if (!pathTracer && m_HasDisplayedFrame && m_InternalWidth > 0 && m_InternalHeight > 0)
+        {
+            int windowW = WINDOW_WIDTH;
+            int windowH = WINDOW_HEIGHT;
+            if (m_Window)
+                SDL_GetWindowSize(m_Window, &windowW, &windowH);
+            windowW = std::max(windowW, 1);
+            windowH = std::max(windowH, 1);
+
+            const float u = ((float)m_PickClickX + 0.5f) / (float)windowW;
+            const float v = ((float)m_PickClickY + 0.5f) / (float)windowH;
+            const uint32_t pixelX = std::min(
+                (uint32_t)std::max(u * (float)m_InternalWidth, 0.0f),
+                m_InternalWidth - 1u);
+            const uint32_t pixelY = std::min(
+                (uint32_t)std::max(v * (float)m_InternalHeight, 0.0f),
+                m_InternalHeight - 1u);
+
+            if (!m_Renderer.ResolvePick(m_FrameConstants, pixelX, pixelY))
+            {
+                std::cerr << "[Picking] Resolve failed" << std::endl;
+            }
+            else if (!m_Renderer.HasPickedSurface())
+            {
+                m_LastPickMissed = true;
+            }
+        }
     }
 
     // Update camera (handles W, S, A, D movement)
@@ -1873,7 +1926,13 @@ void Application::Render()
     // GPU on-screen debug text/lines — draw on top of the final image, under ImGui.
     // Placement probe-index labels rasterize here even when the HZB master
     // switch is off, so the Placement checkbox is enough to see them.
-    if (m_DebugScreenText || probeIndexLabels)
+    if (m_Renderer.HasPickedSurface())
+    {
+        GPU_MARKER(cmdList, L"Picking Sphere");
+        m_Renderer.DispatchPickSphere(m_Renderer.GetFrameGPUAddress());
+    }
+
+    if (m_DebugScreenText || probeIndexLabels || m_Renderer.HasPickedSurface())
     {
         GPU_MARKER(cmdList, L"Debug Text Overlay");
         m_Renderer.RenderDebugTextOverlay(m_Renderer.GetFrameGPUAddress(),
@@ -1904,6 +1963,8 @@ void Application::Render()
 
     // End frame rendering (closes cmdList, executes on m_CommandQueue, presents, waits for GPU)
     m_Renderer.EndFrame();
+
+    m_HasDisplayedFrame = true;
 
     const auto mtT2 = std::chrono::high_resolution_clock::now();
     {
@@ -1961,6 +2022,41 @@ void Application::RenderImGui()
                           "every 60 frames; a MicroProfile dump shows the overlap.");
 
     ImGui::Checkbox("Enable Depth Pre-Pass", &m_EnableDepthPrePass);
+
+    ImGui::Separator();
+    ImGui::Text("Picking");
+    const bool pickingPathTracer = m_UsePathTracer && m_Renderer.IsRayTracingSupported();
+    if (pickingPathTracer)
+        ImGui::TextDisabled("Disabled in path tracer mode.");
+    else
+        ImGui::TextDisabled("Shift+left-click a surface. Plain left-click is Path Visualization.");
+    if (m_Renderer.HasPickedSurface())
+    {
+        const PickedSurface& pick = m_Renderer.GetPickedSurface();
+        ImGui::Text("Pixel: (%u, %u)", pick.pixelX, pick.pixelY);
+        ImGui::Text("Position: %.3f  %.3f  %.3f",
+                    pick.worldPosition[0], pick.worldPosition[1], pick.worldPosition[2]);
+        ImGui::Text("Normal: %.3f  %.3f  %.3f",
+                    pick.worldNormal[0], pick.worldNormal[1], pick.worldNormal[2]);
+        ImGui::Text("View: %.3f  %.3f  %.3f",
+                    pick.viewDirection[0], pick.viewDirection[1], pick.viewDirection[2]);
+        ImGui::Text("Albedo: %.3f  %.3f  %.3f",
+                    pick.albedo[0], pick.albedo[1], pick.albedo[2]);
+        ImGui::Text("Roughness %.3f   Metallic %.3f", pick.roughness, pick.metallic);
+        if (ImGui::Button("Clear Pick"))
+        {
+            m_Renderer.ClearPick();
+            m_LastPickMissed = false;
+        }
+    }
+    else if (m_LastPickMissed)
+    {
+        ImGui::TextDisabled("Last pick missed the scene");
+    }
+    else
+    {
+        ImGui::TextDisabled("No surface picked");
+    }
 
     ImGui::Checkbox("Debug Shadow Map", &m_DebugShadowMap);
 

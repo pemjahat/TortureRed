@@ -53,40 +53,11 @@ Key rules:
 - **Locate first** — find the referenced repository/workspace on disk before editing anything
 - **Discover the same way** — apply Section 1's search commands and location list to the referenced repository; do not use a separate checklist
 - **Cite precisely** — record the file paths, function names, and line ranges used as the reference
-- **Document before coding** — write down what is wrong or what will change in `docs/` before making code changes
 
-## 3. Documentation standards
+## 3. Documentation
 
-When writing any `.md` document, Mermaid diagram, `README`, or documentation output, follow these rules.
+Do **not** create a `docs/taskNNN-*.md` file, design note, or other markdown write-up for a feature or bugfix unless the user explicitly asks for that document. Review the feature in the code and in the running engine.
 
-### Style guides — read before creating
+If the user does ask for a `.md` document, Mermaid diagram, or `README`, follow the style guides in `agentic/` and place the file where the user requested.
 
-| Creating...                  | Read first                                                                   |
-| ---------------------------- | ---------------------------------------------------------------------------- |
-| Any `.md` document           | [markdown_style_guide.md](agentic/markdown_style_guide.md)                   |
-| Any Mermaid diagram          | [mermaid_style_guide.md](agentic/mermaid_style_guide.md), then the specific diagram type in [mermaid_diagrams/](agentic/mermaid_diagrams/) |
-| A specific document type     | Check [markdown_templates/](agentic/markdown_templates/) for a template first |
-
-### Key rules
-
-- **Diagrams** — accessibility caption on every diagram: italic Markdown paragraph directly above the Mermaid code block (works in all renderers); `accTitle`/`accDescr` inside the block are a newer-directive alternative but render as broken boxes in older viewers; `classDef` color classes (no inline `style`); emoji on key nodes
-- **Structure** — one H1, emoji on H2 only, no H5+, horizontal rules after `</details>` blocks
-- **Naming** — all markdown files in `docs/taskNNN-{short-description}.md`
-
-### Workflow
-
-1. Identify whether the task requires a `.md` document, a Mermaid diagram, or both.
-2. Read the relevant style guide(s) listed in the table above **before writing anything**.
-3. Compose the output following the style guide's formatting, structure, and accessibility rules.
-4. Place output files in the correct directory (`docs/` for markdown, or wherever the style guide mandates).
-
-### Available templates
-
-| Template | Use for |
-| -------- | ------- |
-| [decision_record.md](agentic/markdown_templates/decision_record.md) | Architectural decisions |
-| [how_to_guide.md](agentic/markdown_templates/how_to_guide.md) | Step-by-step guides |
-| [project_documentation.md](agentic/markdown_templates/project_documentation.md) | Project overview docs |
-| [status_report.md](agentic/markdown_templates/status_report.md) | Progress reports |
-
-**These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, clarifying questions come before implementation rather than after mistakes, and **all documentation output follows the project style guides from the first draft.**
+**These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.
