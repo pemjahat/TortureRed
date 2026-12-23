@@ -208,4 +208,130 @@ bool FindNumberParam(const std::string& paramsJson, const char* key, double& out
     }
     return false;
 }
+
+bool HasParam(const std::string& paramsJson, const char* key)
+{
+    if (paramsJson.empty() || key == nullptr)
+        return false;
+
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    const int needed = jsmn_parse(&parser, paramsJson.c_str(), paramsJson.size(), nullptr, 0);
+    if (needed <= 0)
+        return false;
+
+    std::vector<jsmntok_t> tokens((size_t)needed);
+    jsmn_init(&parser);
+    const int count = jsmn_parse(&parser, paramsJson.c_str(), paramsJson.size(), tokens.data(), (unsigned)tokens.size());
+    if (count <= 0 || tokens[0].type != JSMN_OBJECT)
+        return false;
+
+    int i = 1;
+    while (i < count)
+    {
+        if (tokens[i].type != JSMN_STRING || i + 1 >= count)
+            return false;
+        if (TokenEquals(paramsJson, tokens[i], key))
+            return true;
+        i = SkipToken(tokens, i + 1);
+    }
+    return false;
+}
+
+bool FindBoolParam(const std::string& paramsJson, const char* key, bool& out)
+{
+    if (paramsJson.empty() || key == nullptr)
+        return false;
+
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    const int needed = jsmn_parse(&parser, paramsJson.c_str(), paramsJson.size(), nullptr, 0);
+    if (needed <= 0)
+        return false;
+
+    std::vector<jsmntok_t> tokens((size_t)needed);
+    jsmn_init(&parser);
+    const int count = jsmn_parse(&parser, paramsJson.c_str(), paramsJson.size(), tokens.data(), (unsigned)tokens.size());
+    if (count <= 0 || tokens[0].type != JSMN_OBJECT)
+        return false;
+
+    int i = 1;
+    while (i < count)
+    {
+        if (tokens[i].type != JSMN_STRING || i + 1 >= count)
+            return false;
+        const jsmntok_t& keyTok = tokens[i];
+        const jsmntok_t& valTok = tokens[i + 1];
+        if (TokenEquals(paramsJson, keyTok, key))
+        {
+            if (valTok.type != JSMN_PRIMITIVE)
+                return false;
+            const std::string n = TokenString(paramsJson, valTok);
+            if (n == "true")
+            {
+                out = true;
+                return true;
+            }
+            if (n == "false")
+            {
+                out = false;
+                return true;
+            }
+            return false;
+        }
+        i = SkipToken(tokens, i + 1);
+    }
+    return false;
+}
+
+bool FindIntArrayParam(const std::string& paramsJson, const char* key, std::vector<int64_t>& out)
+{
+    out.clear();
+    if (paramsJson.empty() || key == nullptr)
+        return false;
+
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    const int needed = jsmn_parse(&parser, paramsJson.c_str(), paramsJson.size(), nullptr, 0);
+    if (needed <= 0)
+        return false;
+
+    std::vector<jsmntok_t> tokens((size_t)needed);
+    jsmn_init(&parser);
+    const int count = jsmn_parse(&parser, paramsJson.c_str(), paramsJson.size(), tokens.data(), (unsigned)tokens.size());
+    if (count <= 0 || tokens[0].type != JSMN_OBJECT)
+        return false;
+
+    int i = 1;
+    while (i < count)
+    {
+        if (tokens[i].type != JSMN_STRING || i + 1 >= count)
+            return false;
+        const jsmntok_t& keyTok = tokens[i];
+        const jsmntok_t& valTok = tokens[i + 1];
+        if (TokenEquals(paramsJson, keyTok, key))
+        {
+            if (valTok.type != JSMN_ARRAY)
+                return false;
+            int child = i + 2;
+            for (int n = 0; n < valTok.size; ++n)
+            {
+                if (child >= count || tokens[child].type != JSMN_PRIMITIVE)
+                    return false;
+                const std::string tok = TokenString(paramsJson, tokens[child]);
+                if (tok.empty() || tok.find_first_of(".eE") != std::string::npos)
+                    return false;
+                char* end = nullptr;
+                const long long v = std::strtoll(tok.c_str(), &end, 10);
+                if (end == tok.c_str() || *end != '\0')
+                    return false;
+                out.push_back((int64_t)v);
+                child = SkipToken(tokens, child);
+            }
+            return true;
+        }
+        i = SkipToken(tokens, i + 1);
+    }
+    return false;
+}
 }

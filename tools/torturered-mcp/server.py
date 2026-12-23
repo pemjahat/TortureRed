@@ -47,15 +47,40 @@ def get_gi_probe_grid() -> dict:
 
 
 @mcp.tool()
-def get_gi_probes_near_camera(radius_m: float = 0.0, max_count: int = 32) -> dict:
+def get_gi_probes_near_camera(radius_m: float = 0.0, max_count: int = 32, use_frustum: bool = False) -> dict:
     """Return GI probe indexes near the camera, with offsets, world positions, cells, and validity.
 
     Pass radius_m <= 0 to use the live Active Radius. max_count is clamped to 1..256.
+    Set use_frustum to keep only probes inside the live camera frustum, expanded by 1.5 spacings.
     """
-    params: dict = {"max_count": max_count}
+    params: dict = {"max_count": max_count, "use_frustum": use_frustum}
     if radius_m > 0.0:
         params["radius_m"] = radius_m
     return _call("get_gi_probes_near_camera", params)
+
+
+@mcp.tool()
+def get_gi_probe_irradiance(
+    probe_indices: list[int] | None = None,
+    radius_m: float = 0.0,
+    max_count: int = 32,
+    use_frustum: bool = False,
+) -> dict:
+    """Return live folded lighting for named GI probes or the camera region.
+
+    Pass probe_indices to read those probes and skip the camera walk.
+    Otherwise pass radius_m <= 0 to use the live Active Radius. max_count is clamped to 1..256.
+    Set use_frustum to keep only probes inside the live camera frustum, expanded by 1.5 spacings.
+    """
+    params: dict = {}
+    if probe_indices is not None:
+        params["probe_indices"] = probe_indices
+    else:
+        params["max_count"] = max_count
+        params["use_frustum"] = use_frustum
+        if radius_m > 0.0:
+            params["radius_m"] = radius_m
+    return _call("get_gi_probe_irradiance", params)
 
 #step 3: run mcp server - hand over to SDK
 if __name__ == "__main__":

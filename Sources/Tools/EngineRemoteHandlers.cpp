@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <sstream>
+#include <unordered_set>
 #include <vector>
 
 namespace
@@ -90,6 +91,7 @@ EngineResponse HandleEngineCommand(Application& app, const EngineJson::Request& 
 
         float radius = app.GetBakedGIActiveRadius();
         uint32_t maxCount = kDefaultNearbyCount;
+        bool useFrustum = false;
 
         double number = 0.0;
         if (EngineJson::FindNumberParam(request.paramsJson, "radius_m", number))
@@ -104,15 +106,20 @@ EngineResponse HandleEngineCommand(Application& app, const EngineJson::Request& 
                 return Fail(request, "INVALID_PARAMS", "max_count must be an integer from 1 to 256");
             maxCount = (uint32_t)number;
         }
+        if (EngineJson::HasParam(request.paramsJson, "use_frustum") &&
+            !EngineJson::FindBoolParam(request.paramsJson, "use_frustum", useFrustum))
+            return Fail(request, "INVALID_PARAMS", "use_frustum must be a boolean");
 
-        const DirectX::XMFLOAT3 camPos = app.GetCamera().GetPosition();
+        const BakedGI::ProbeRegionQuery query = app.MakeCameraProbeRegionQuery(radius, useFrustum);
         std::vector<BakedGI::NearbyProbe> probes;
-        gi.QueryProbesNearPoint(camPos, radius, maxCount, probes);
+        gi.QueryProbesNearPoint(query, maxCount, probes);
 
+        const DirectX::XMFLOAT3 camPos = query.center;
         std::ostringstream out;
         out << "{\"camera_position\":" << EngineJson::FloatArray3(camPos.x, camPos.y, camPos.z)
             << ",\"radius_m\":" << radius
             << ",\"max_count\":" << maxCount
+            << ",\"use_frustum\":" << (useFrustum ? "true" : "false")
             << ",\"count\":" << probes.size()
             << ",\"probes\":[";
         for (size_t i = 0; i < probes.size(); ++i)
@@ -130,6 +137,120 @@ EngineResponse HandleEngineCommand(Application& app, const EngineJson::Request& 
                           p.cellX, p.cellY, p.cellZ,
                           p.distance,
                           p.valid ? "true" : "false");
+            out << row;
+        }
+        out << "]}";
+        return Ok(request, out.str());
+    }
+
+    if (request.cmd == "get_gi_probe_irradiance")
+    {
+        Renderer& renderer = app.GetRenderer();
+        BakedGI& gi = renderer.GetBakedGI();
+        if (!gi.IsValid())
+            return Fail(request, "NOT_FOUND", "GI probe grid is not baked");
+
+        std::vector<BakedGI::NearbyProbe> identity;
+        bool usedNamed = false;
+        float radius = app.GetBakedGIActiveRadius();
+        uint32_t maxCount = kDefaultNearbyCount;
+        bool useFrustum = false;
+
+        if (EngineJson::HasParam(request.paramsJson, "probe_indices"))
+        {
+            usedNamed = true;
+            std::vector<int64_t> raw;
+            if (!EngineJson::FindIntArrayParam(request.paramsJson, "probe_indices", raw))
+                return Fail(request, "INVALID_PARAMS", "probe_indices must be an array of integers");
+            if (raw.empty() || raw.size() > kMaxNearbyCount)
+                return Fail(request, "INVALID_PARAMS", "probe_indices must contain 1 to 256 entries");
+
+            std::unordered_set<uint32_t> seen;
+            identity.reserve(raw.size());
+            for (int64_t value : raw)
+            {
+                if (value < 0 || value >= (int64_t)gi.GetProbeCount())
+                    return Fail(request, "INVALID_PARAMS", "probe_indices contains an out-of-range index");
+                const uint32_t index = (uint32_t)value;
+                if (!seen.insert(index).second)
+                    return Fail(request, "INVALID_PARAMS", "probe_indices contains a duplicate index");
+                BakedGI::NearbyProbe row;
+                if (!gi.DescribeProbe(index, row))
+                    return Fail(request, "INVALID_PARAMS", "probe_indices contains an out-of-range index");
+                identity.push_back(row);
+            }
+        }
+        else
+        {
+            double number = 0.0;
+            if (EngineJson::FindNumberParam(request.paramsJson, "radius_m", number))
+            {
+                if (!std::isfinite(number) || number <= 0.0)
+                    return Fail(request, "INVALID_PARAMS", "radius_m must be a finite number greater than 0");
+                radius = (float)number;
+            }
+            if (EngineJson::FindNumberParam(request.paramsJson, "max_count", number))
+            {
+                if (!std::isfinite(number) || number < 1.0 || number > (double)kMaxNearbyCount)
+                    return Fail(request, "INVALID_PARAMS", "max_count must be an integer from 1 to 256");
+                maxCount = (uint32_t)number;
+            }
+            if (EngineJson::HasParam(request.paramsJson, "use_frustum") &&
+                !EngineJson::FindBoolParam(request.paramsJson, "use_frustum", useFrustum))
+                return Fail(request, "INVALID_PARAMS", "use_frustum must be a boolean");
+
+            const BakedGI::ProbeRegionQuery query = app.MakeCameraProbeRegionQuery(radius, useFrustum);
+            gi.QueryProbesNearPoint(query, maxCount, identity);
+        }
+
+        std::vector<uint32_t> indices;
+        indices.reserve(identity.size());
+        for (const BakedGI::NearbyProbe& row : identity)
+            indices.push_back(row.index);
+
+        std::vector<BakedGI::ProbeIrradianceSample> samples;
+        if (!indices.empty() &&
+            !renderer.ReadBakedGIProbeIrradiance(indices.data(), (uint32_t)indices.size(), samples))
+            return Fail(request, "ENGINE_ERROR", "GI probe irradiance readback failed");
+        if (samples.size() != identity.size())
+            return Fail(request, "ENGINE_ERROR", "GI probe irradiance readback size mismatch");
+
+        const bool hasSkyAmbient = gi.HasSkyVisBins() &&
+            renderer.GetSkyMatrixSRVIndex() != Sky::kMatrixNoSRV;
+
+        std::ostringstream out;
+        out << "{\"count\":" << identity.size()
+            << ",\"has_sky_ambient\":" << (hasSkyAmbient ? "true" : "false");
+        if (!usedNamed)
+        {
+            out << ",\"radius_m\":" << radius
+                << ",\"max_count\":" << maxCount
+                << ",\"use_frustum\":" << (useFrustum ? "true" : "false");
+        }
+        out << ",\"probes\":[";
+        for (size_t i = 0; i < identity.size(); ++i)
+        {
+            const BakedGI::NearbyProbe& p = identity[i];
+            const BakedGI::ProbeIrradianceSample& s = samples[i];
+            if (i != 0)
+                out << ",";
+            char row[1024];
+            std::snprintf(row, sizeof(row),
+                          "{\"index\":%u,\"offset\":%s,\"world_position\":%s,"
+                          "\"cell\":[%u,%u,%u],\"valid\":%s,"
+                          "\"lit_total_dc\":%s,\"lit_sky_dc\":%s,\"lit_sun_dc\":%s,"
+                          "\"sky_ambient_dc\":%s,\"irradiance_lum\":%.6f,\"sky_vis_open_mean\":%.6f}",
+                          p.index,
+                          EngineJson::FloatArray3(p.offset.x, p.offset.y, p.offset.z).c_str(),
+                          EngineJson::FloatArray3(p.world.x, p.world.y, p.world.z).c_str(),
+                          p.cellX, p.cellY, p.cellZ,
+                          p.valid ? "true" : "false",
+                          EngineJson::FloatArray3(s.litTotalDC[0], s.litTotalDC[1], s.litTotalDC[2]).c_str(),
+                          EngineJson::FloatArray3(s.litSkyDC[0], s.litSkyDC[1], s.litSkyDC[2]).c_str(),
+                          EngineJson::FloatArray3(s.litSunDC[0], s.litSunDC[1], s.litSunDC[2]).c_str(),
+                          EngineJson::FloatArray3(s.skyAmbientDC[0], s.skyAmbientDC[1], s.skyAmbientDC[2]).c_str(),
+                          s.irradianceLum,
+                          s.skyVisOpenMean);
             out << row;
         }
         out << "]}";

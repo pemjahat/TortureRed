@@ -320,11 +320,44 @@ public:
         bool              valid = false;
     };
 
-    // Closest probes inside `radius` of `point`, valid and dead, nearest first.
+    // Closest probes matching `query`, valid and dead, nearest first.
     // Writes at most maxCount rows. Returns how many it wrote. A non-finite
-    // point or radius, a radius <= 0, or maxCount == 0 writes 0 rows.
+    // centre or radius, a radius <= 0, or maxCount == 0 writes 0 rows.
+    // When query.useFrustum is set, the same expanded-frustum test as Active
+    // Region still applies after the radius test.
+    uint32_t          QueryProbesNearPoint(const ProbeRegionQuery& query,
+                                           uint32_t maxCount, std::vector<NearbyProbe>& out) const;
+    // Sphere-only convenience: centre `point`, radius `radius`, no frustum.
     uint32_t          QueryProbesNearPoint(const DirectX::XMFLOAT3& point, float radius,
                                            uint32_t maxCount, std::vector<NearbyProbe>& out) const;
+
+    // Identity row for one in-range probe. Distance is 0. Returns false when
+    // the grid is unbaked or the index is past the probe count.
+    bool              DescribeProbe(uint32_t index, NearbyProbe& out) const;
+
+    static constexpr uint32_t kMaxProbeIrradianceReads = 256u;
+
+    struct ProbeIrradianceSample
+    {
+        uint32_t index = 0;
+        bool     valid = false;
+        float    litTotalDC[3] = {};
+        float    litSkyDC[3] = {};
+        float    litSunDC[3] = {};
+        float    skyAmbientDC[3] = {};
+        float    irradianceLum = 0.0f;
+        float    skyVisOpenMean = 0.0f;
+    };
+
+    // On-demand lighting readback. Records a compute pass that copies DC
+    // lighting for `count` probes into a readback buffer. The caller executes
+    // the list and waits, then calls ReadProbeIrradianceReadback.
+    bool RecordProbeIrradianceReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
+                                       ID3D12RootSignature* rootSignature,
+                                       D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                       const uint32_t* probeIndices, uint32_t count,
+                                       uint32_t skyMatrixSRVIndex);
+    bool ReadProbeIrradianceReadback(uint32_t count, std::vector<ProbeIrradianceSample>& out) const;
 
     // CPU shadow. RecordProbeOffsetUpload copies it to the GPU buffer.
     // Returns false when probe is out of range, no buffer exists, or a
@@ -1017,6 +1050,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> m_PhotonCountReadback;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_PhotonEmitPSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_ProbeIndexLabelPSO; // Placement nearby index labels
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_ProbeIrradiancePSO; // MCP lighting readback
+    GPUBuffer m_ProbeIrradianceIndices;
+    GPUBuffer m_ProbeIrradianceIndexUpload;
+    GPUBuffer m_ProbeIrradianceOut;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_ProbeIrradianceReadback;
     bool     m_PhotonValid = false;
     uint32_t m_PhotonTotal = 0;      // Σ min(count, cap) — set by LogPhotonStats
     uint32_t m_PhotonSunState = 0;

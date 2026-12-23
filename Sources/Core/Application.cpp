@@ -497,6 +497,11 @@ BakedGI::ProbeRegionQuery MakeProbeRegionQuery(const Camera& camera, float radiu
 
 } // namespace
 
+BakedGI::ProbeRegionQuery Application::MakeCameraProbeRegionQuery(float radius, bool useFrustum) const
+{
+    return MakeProbeRegionQuery(m_Camera, radius, useFrustum, m_Renderer.GetBakedGI().GetSpacing());
+}
+
 void Application::Update(float deltaTime)
 {
     // Remote commands run on the main thread before camera integration, so a
@@ -686,8 +691,8 @@ void Application::Update(float deltaTime)
             ? gi.GetProbeOffsetSRVIndex() : BakedGI::kProbeOffsetNoSRV;
         if (m_BakedGIDebugView == 12 && gi.IsValid())
         {
-            gi.SelectProbesInRegion(MakeProbeRegionQuery(
-                m_Camera, m_BakedGIActiveRadius, m_BakedGIActiveFrustum, gi.GetSpacing()));
+            gi.SelectProbesInRegion(MakeCameraProbeRegionQuery(
+                m_BakedGIActiveRadius, m_BakedGIActiveFrustum));
             m_FrameConstants.bakedGIActiveProbeSRVIndex = gi.GetActiveProbeSRVIndex();
             m_FrameConstants.bakedGIActiveProbeCount = gi.GetActiveProbeCount();
             m_FrameConstants.bakedGIIrradianceGapRatio = m_BakedGIIrradianceGapRatio;

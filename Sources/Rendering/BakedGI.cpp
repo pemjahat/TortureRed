@@ -80,6 +80,9 @@ static_assert(offsetof(BakedGIRayDebugParams, probeOffsetSRVIdx) == 68, "ray-deb
 static_assert(sizeof(BakedGIRayDebugParams)                    == 72, "ray-debug params: size changed");
 static_assert(sizeof(BakedGIProbeIndexLabelParams)             == 32, "probe-index label params: size changed");
 static_assert(sizeof(BakedGIProbeIndexLabelParams) <= sizeof(DDGIParams), "probe-index label params exceed root slot 12");
+static_assert(sizeof(BakedGIProbeIrradianceParams)             == 36, "probe-irradiance params: size changed");
+static_assert(sizeof(BakedGIProbeIrradianceParams) <= sizeof(DDGIParams), "probe-irradiance params exceed root slot 12");
+static_assert(sizeof(BakedGIProbeIrradianceRecord)             == 96, "probe-irradiance record: size changed");
 
 static_assert(offsetof(FrameConstants, bakedGIUseFilled)       == 1168, "runtime FILLED flag moved");
 // The two ray-debug source fields are appended after the last 4-byte scalar,
@@ -519,6 +522,21 @@ void BakedGI::CreatePipelines(ID3D12Device* device, ID3D12RootSignature* rootSig
         {
             computeDesc.CS = { cs.data(), cs.size() };
             device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&m_ProbeIndexLabelPSO));
+        }
+    }
+
+    // --- MCP irradiance readback (compute, on demand, no ray query) ---
+    {
+        std::cout << "[BakedGI] compiling probe-irradiance readback shader..." << std::endl;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+        computeDesc.pRootSignature = rootSignature;
+        auto cs = GraphicsHelper::CompileShader("Shaders/BakedGI_ProbeReadback.hlsl",
+                                                "ProbeIrradianceCS", "cs_6_6");
+        std::cout << "[BakedGI] probe-irradiance readback shader: " << (cs.empty() ? "FAILED" : "ok") << std::endl;
+        if (!cs.empty())
+        {
+            computeDesc.CS = { cs.data(), cs.size() };
+            device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&m_ProbeIrradiancePSO));
         }
     }
 
@@ -2645,16 +2663,12 @@ uint32_t BakedGI::CollectProbeIndexLabels(const DirectX::XMFLOAT3& center, float
     return (uint32_t)m_ProbeIndexLabelsCPU.size();
 }
 
-uint32_t BakedGI::QueryProbesNearPoint(const DirectX::XMFLOAT3& point, float radius,
+uint32_t BakedGI::QueryProbesNearPoint(const ProbeRegionQuery& query,
                                        uint32_t maxCount, std::vector<NearbyProbe>& out) const
 {
     out.clear();
     if (!m_Valid)
         return 0u;
-
-    ProbeRegionQuery query = {};
-    query.center = point;
-    query.radius = radius;
 
     std::vector<ProbeRegionHit> hits;
     QueryProbesInRegion(query, maxCount, hits);
@@ -2685,6 +2699,201 @@ uint32_t BakedGI::QueryProbesNearPoint(const DirectX::XMFLOAT3& point, float rad
     if (haveMeta)
         m_MetaReadback->Unmap(0, nullptr);
     return (uint32_t)out.size();
+}
+
+uint32_t BakedGI::QueryProbesNearPoint(const DirectX::XMFLOAT3& point, float radius,
+                                       uint32_t maxCount, std::vector<NearbyProbe>& out) const
+{
+    ProbeRegionQuery query = {};
+    query.center = point;
+    query.radius = radius;
+    return QueryProbesNearPoint(query, maxCount, out);
+}
+
+bool BakedGI::DescribeProbe(uint32_t index, NearbyProbe& out) const
+{
+    out = {};
+    if (!m_Valid || index >= m_ProbeCount || m_DimX == 0u || m_DimY == 0u)
+        return false;
+
+    const uint32_t layerSize = m_DimX * m_DimY;
+    out.index = index;
+    out.cellX = index % m_DimX;
+    out.cellY = (index / m_DimX) % m_DimY;
+    out.cellZ = index / layerSize;
+    out.offset = GetProbeOffset(index);
+    out.world = {
+        m_GridMin.x + (float)out.cellX * m_Spacing + out.offset.x,
+        m_GridMin.y + (float)out.cellY * m_Spacing + out.offset.y,
+        m_GridMin.z + (float)out.cellZ * m_Spacing + out.offset.z };
+    out.distance = 0.0f;
+
+    uint32_t metaWord = 0;
+    out.valid = ReadProbeMeta(index, metaWord) == ProbeMetaStatus::Ok && ((metaWord & 0x1u) != 0u);
+    return true;
+}
+
+namespace
+{
+    bool EnsureProbeIrradianceBuffers(ID3D12Device* device, GPUBuffer& indices, GPUBuffer& upload,
+                                      GPUBuffer& output, Microsoft::WRL::ComPtr<ID3D12Resource>& readback)
+    {
+        if (!device)
+            return false;
+        if (indices.resource && upload.resource && output.resource && readback)
+            return true;
+
+        if (!CreateStructuredBuffer(indices, sizeof(uint32_t), BakedGI::kMaxProbeIrradianceReads,
+                                    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
+                                    "SB_BakedGIProbeIrradianceIdx") ||
+            !CreateBuffer(upload, (UINT64)BakedGI::kMaxProbeIrradianceReads * sizeof(uint32_t),
+                          D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false, false,
+                          "UB_BakedGIProbeIrradianceIdx") ||
+            !CreateStructuredBuffer(output, sizeof(BakedGIProbeIrradianceRecord),
+                                    BakedGI::kMaxProbeIrradianceReads,
+                                    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    "SB_BakedGIProbeIrradianceOut"))
+        {
+            std::cerr << "[BakedGI] Failed to create the probe-irradiance buffers" << std::endl;
+            return false;
+        }
+
+        D3D12_HEAP_PROPERTIES heapProps = {};
+        heapProps.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(
+            (UINT64)BakedGI::kMaxProbeIrradianceReads * sizeof(BakedGIProbeIrradianceRecord));
+        if (FAILED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                   IID_PPV_ARGS(&readback))))
+        {
+            std::cerr << "[BakedGI] Failed to create the probe-irradiance readback buffer" << std::endl;
+            return false;
+        }
+        GraphicsHelper::SetObjectName(readback.Get(), "RB_BakedGIProbeIrradiance");
+        return true;
+    }
+}
+
+bool BakedGI::RecordProbeIrradianceReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
+                                            ID3D12RootSignature* rootSignature,
+                                            D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                            const uint32_t* probeIndices, uint32_t count,
+                                            uint32_t skyMatrixSRVIndex)
+{
+    if (!device || !cmdList || !rootSignature || !m_ProbeIrradiancePSO || !m_Valid)
+        return false;
+    if (!probeIndices || count == 0u || count > kMaxProbeIrradianceReads)
+        return false;
+    if (!m_LitProbes.resource || !m_LitProbesSky.resource || !m_LitProbesSun.resource || !m_Meta.resource)
+        return false;
+    if (m_LitProbes.srvIndex < 0 || m_LitProbesSky.srvIndex < 0 ||
+        m_LitProbesSun.srvIndex < 0 || m_Meta.srvIndex < 0)
+        return false;
+
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        if (probeIndices[i] >= m_ProbeCount)
+            return false;
+    }
+
+    if (!EnsureProbeIrradianceBuffers(device, m_ProbeIrradianceIndices, m_ProbeIrradianceIndexUpload,
+                                      m_ProbeIrradianceOut, m_ProbeIrradianceReadback))
+        return false;
+    if (!m_ProbeIrradianceIndexUpload.cpuPtr || m_ProbeIrradianceIndices.srvIndex < 0 ||
+        m_ProbeIrradianceOut.uavIndex < 0)
+        return false;
+
+    const UINT64 indexBytes = (UINT64)count * sizeof(uint32_t);
+    memcpy(m_ProbeIrradianceIndexUpload.cpuPtr, probeIndices, (size_t)indexBytes);
+    m_ProbeIrradianceIndices.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
+    cmdList->CopyBufferRegion(m_ProbeIrradianceIndices.resource.Get(), 0,
+                              m_ProbeIrradianceIndexUpload.resource.Get(), 0, indexBytes);
+    m_ProbeIrradianceIndices.Transition(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    const D3D12_RESOURCE_STATES shaderRead =
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    m_LitProbes.Transition(cmdList, shaderRead);
+    m_LitProbesSky.Transition(cmdList, shaderRead);
+    m_LitProbesSun.Transition(cmdList, shaderRead);
+    m_Meta.Transition(cmdList, shaderRead);
+    if (m_SkyVisBinsValid && m_SkyVisBins.resource)
+        m_SkyVisBins.Transition(cmdList, shaderRead);
+    m_ProbeIrradianceOut.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    const bool hasSkyAmbient = m_SkyVisBinsValid &&
+        skyMatrixSRVIndex != 0xFFFFFFFFu &&
+        GetSkyVisBinsSRVIndex() != kSkyVisBinsNoSRV;
+
+    BakedGIProbeIrradianceParams p = {};
+    p.probeCount = count;
+    p.indexSRVIdx = (uint32_t)m_ProbeIrradianceIndices.srvIndex;
+    p.outUAVIdx = (uint32_t)m_ProbeIrradianceOut.uavIndex;
+    p.litSRVIdx = (uint32_t)m_LitProbes.srvIndex;
+    p.litSkySRVIdx = (uint32_t)m_LitProbesSky.srvIndex;
+    p.litSunSRVIdx = (uint32_t)m_LitProbesSun.srvIndex;
+    p.metaSRVIdx = (uint32_t)m_Meta.srvIndex;
+    p.visBinsSRVIdx = hasSkyAmbient ? GetSkyVisBinsSRVIndex() : kSkyVisBinsNoSRV;
+    p.ambientMatrixSRVIdx = hasSkyAmbient ? skyMatrixSRVIndex : 0xFFFFFFFFu;
+
+    cmdList->SetComputeRootSignature(rootSignature);
+    cmdList->SetDescriptorHeaps(1, GraphicsHelper::GetSRVHeapAddress());
+    cmdList->SetComputeRootConstantBufferView(0, frameCBAddress);
+    cmdList->SetComputeRoot32BitConstants(12, sizeof(BakedGIProbeIrradianceParams) / 4, &p, 0);
+    cmdList->SetPipelineState(m_ProbeIrradiancePSO.Get());
+    cmdList->Dispatch((count + 63u) / 64u, 1, 1);
+
+    D3D12_RESOURCE_BARRIER uav = CD3DX12_RESOURCE_BARRIER::UAV(m_ProbeIrradianceOut.resource.Get());
+    cmdList->ResourceBarrier(1, &uav);
+
+    m_ProbeIrradianceOut.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cmdList->CopyBufferRegion(m_ProbeIrradianceReadback.Get(), 0,
+                              m_ProbeIrradianceOut.resource.Get(), 0,
+                              (UINT64)count * sizeof(BakedGIProbeIrradianceRecord));
+    m_ProbeIrradianceOut.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    // Restore the post-fold / post-bake states the runtime path expects.
+    m_LitProbes.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_LitProbesSky.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_LitProbesSun.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_Meta.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    return true;
+}
+
+bool BakedGI::ReadProbeIrradianceReadback(uint32_t count, std::vector<ProbeIrradianceSample>& out) const
+{
+    out.clear();
+    if (!m_ProbeIrradianceReadback || count == 0u || count > kMaxProbeIrradianceReads)
+        return false;
+
+    BakedGIProbeIrradianceRecord* recs = nullptr;
+    if (FAILED(m_ProbeIrradianceReadback->Map(0, nullptr, reinterpret_cast<void**>(&recs))))
+        return false;
+
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const BakedGIProbeIrradianceRecord& rec = recs[i];
+        ProbeIrradianceSample sample;
+        sample.index = rec.index;
+        sample.valid = rec.valid != 0u;
+        sample.litTotalDC[0] = rec.litTotalDC.x;
+        sample.litTotalDC[1] = rec.litTotalDC.y;
+        sample.litTotalDC[2] = rec.litTotalDC.z;
+        sample.litSkyDC[0] = rec.litSkyDC.x;
+        sample.litSkyDC[1] = rec.litSkyDC.y;
+        sample.litSkyDC[2] = rec.litSkyDC.z;
+        sample.litSunDC[0] = rec.litSunDC.x;
+        sample.litSunDC[1] = rec.litSunDC.y;
+        sample.litSunDC[2] = rec.litSunDC.z;
+        sample.skyAmbientDC[0] = rec.skyAmbientDC.x;
+        sample.skyAmbientDC[1] = rec.skyAmbientDC.y;
+        sample.skyAmbientDC[2] = rec.skyAmbientDC.z;
+        sample.irradianceLum = rec.irradianceLum;
+        sample.skyVisOpenMean = rec.skyVisOpenMean;
+        out.push_back(sample);
+    }
+    m_ProbeIrradianceReadback->Unmap(0, nullptr);
+    return true;
 }
 
 uint32_t BakedGI::GetProbeIndexLabelSRVIndex() const

@@ -794,7 +794,8 @@ void Renderer::CreateRootSignature()
         std::max(sizeof(BakedGIUpdateParams), std::max(sizeof(BakedGIVisParams),
         std::max(sizeof(BakedGIRayDebugParams), std::max(sizeof(BakedGIIterFoldParams),
         std::max(sizeof(BakedGIPhotonEmitParams),
-        sizeof(DDGIParams)))))))));
+        std::max(sizeof(BakedGIProbeIrradianceParams),
+        sizeof(DDGIParams))))))))));
     rootParameters[12].InitAsConstants(static_cast<UINT>(kParam12Max / 4), 2, 0); // b2: max of all shared-slot params
 
     CD3DX12_STATIC_SAMPLER_DESC samplers[2];
@@ -1236,6 +1237,25 @@ bool Renderer::RayDebugBakedGI(Model* model, uint32_t probeIndex,
     if (ok)
         m_BakedGI.LogRayDebugReadout();
     return ok;
+}
+
+bool Renderer::ReadBakedGIProbeIrradiance(const uint32_t* probeIndices, uint32_t count,
+                                          std::vector<BakedGI::ProbeIrradianceSample>& out)
+{
+    out.clear();
+    if (!probeIndices || count == 0u || !m_BakedGI.IsValid())
+        return false;
+
+    CHECK_HR(m_CommandAllocator->Reset(), "CommandAllocator Reset failed");
+    CHECK_HR(m_CommandList->Reset(m_CommandAllocator.Get(), nullptr), "CommandList Reset failed");
+
+    const bool recorded = m_BakedGI.RecordProbeIrradianceReadback(
+        m_Device.Get(), m_CommandList.Get(), m_RootSignature.Get(),
+        m_FrameCB.gpuAddress, probeIndices, count, GetSkyMatrixSRVIndex());
+    ExecuteCommandList();
+    if (!recorded)
+        return false;
+    return m_BakedGI.ReadProbeIrradianceReadback(count, out);
 }
 
 void Renderer::DrawBakedGIProbeDebug(Model* model, const FrameConstants& frame, uint32_t outputWidth, uint32_t outputHeight)

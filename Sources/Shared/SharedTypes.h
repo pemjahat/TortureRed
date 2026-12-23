@@ -1314,6 +1314,38 @@ struct BakedGIProbeIndexLabelParams {
     uint  ProbeIndexSRVIdx;   // StructuredBuffer<uint> nearby probe indices
 };
 
+// MCP irradiance readback — root constants b2 (param 12).
+// One thread per requested probe. No ray query. Sentinel 0xFFFFFFFF on the
+// vis-bin or sky-matrix SRV means sky ambient is not resident.
+struct BakedGIProbeIrradianceParams {
+    uint probeCount;            // entries in the index list, 1..256
+    uint indexSRVIdx;           // StructuredBuffer<uint> requested probe indices
+    uint outUAVIdx;             // RWStructuredBuffer<BakedGIProbeIrradianceRecord>
+    uint litSRVIdx;             // total lit SH9
+    uint litSkySRVIdx;          // sky-bounce lit SH9
+    uint litSunSRVIdx;          // sun-bounce lit SH9
+    uint metaSRVIdx;            // per-probe validity bits
+    uint visBinsSRVIdx;         // 16 open fractions per probe, or 0xFFFFFFFF
+    uint ambientMatrixSRVIdx;   // sky ambient matrix, or 0xFFFFFFFF
+};
+
+// One compact lighting record. 96 B, 16-byte aligned, matching the HLSL
+// structured-buffer layout. CPU fills identity fields separately.
+struct BakedGIProbeIrradianceRecord {
+    uint   index;
+    uint   valid;
+    uint   pad0;
+    uint   pad1;
+    float4 litTotalDC;
+    float4 litSkyDC;
+    float4 litSunDC;
+    float4 skyAmbientDC;
+    float  irradianceLum;
+    float  skyVisOpenMean;
+    float  pad2;
+    float  pad3;
+};
+
 // =============================================================================
 // Two-Pass Occlusion Culling — constants shared by CullInstancesCS / CullMeshletsCS
 // =============================================================================

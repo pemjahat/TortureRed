@@ -117,6 +117,9 @@ public:
                          BakedGI::RayDebugSource source,
                          uint32_t skyDirection,
                          uint32_t sunState = 8u);
+    // On-demand lighting readback for MCP. Runs on a synced GPU before BeginFrame.
+    bool ReadBakedGIProbeIrradiance(const uint32_t* probeIndices, uint32_t count,
+                                    std::vector<BakedGI::ProbeIrradianceSample>& out);
     // On-demand first-bounce photon-map emit for ONE sun hour state. Debug
     // only (the transport bake reads nothing from it); the caller runs it on a
     // synced GPU (the BakeGIProbes pattern) and LogPhotonStats rides the wait.
@@ -139,6 +142,7 @@ public:
     void UploadBakedGIProbeIndexLabels();
     void DispatchBakedGIProbeIndexLabels(uint32_t backbufferWidth, uint32_t backbufferHeight);
     BakedGI& GetBakedGI() { return m_BakedGI; }
+    const BakedGI& GetBakedGI() const { return m_BakedGI; }
 
     // DDGI (indirect method 3) — a runtime octahedral irradiance probe volume.
     // Exclusive with BakedGI and ReSTIR GI; ddgiMode in FrameConstants

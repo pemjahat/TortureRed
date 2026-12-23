@@ -29,6 +29,9 @@ public:
     Renderer& GetRenderer() { return m_Renderer; }
     const Renderer& GetRenderer() const { return m_Renderer; }
     float GetBakedGIActiveRadius() const { return m_BakedGIActiveRadius; }
+    // Same region description Active Region uses: camera position, radius, and
+    // the optional frustum expanded by kActiveFrustumMarginSpacings * spacing.
+    BakedGI::ProbeRegionQuery MakeCameraProbeRegionQuery(float radius, bool useFrustum) const;
 
 private:
     void Initialize();
