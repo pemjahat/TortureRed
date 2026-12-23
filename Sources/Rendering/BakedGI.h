@@ -191,9 +191,16 @@ public:
     // Renderer::BakeGIProbes wrapper follows the BuildAccelerationStructures
     // reset/record/ExecuteCommandList pattern, so buffers are never in flight
     // when released.
-    // preserveOffsets keeps the CPU offset shadow only when this bake's grid
-    // (dims, spacing, origin, count) matches the shadow. Any other grid zeros it.
-    // The default rebuild starts from the lattice.
+    // How RecordBake initializes the CPU offset shadow after the grid is known.
+    // LoadFromDisk is the startup path. PreserveInMemory keeps the current
+    // shadow when the grid is unchanged. Zero starts from the lattice.
+    enum class ProbeOffsetBakeMode : uint32_t
+    {
+        Zero = 0,
+        PreserveInMemory = 1,
+        LoadFromDisk = 2,
+    };
+
     bool RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
                     ID3D12RootSignature* rootSignature, Model* model,
                     D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
@@ -202,7 +209,8 @@ public:
                     D3D12_GPU_VIRTUAL_ADDRESS drawNodesAddress,
                     D3D12_GPU_VIRTUAL_ADDRESS indicesAddress,
                     D3D12_GPU_VIRTUAL_ADDRESS verticesAddress,
-                    float spacing, bool preserveOffsets = false);
+                    float spacing,
+                    ProbeOffsetBakeMode offsetMode = ProbeOffsetBakeMode::LoadFromDisk);
 
     // Rebake one probe. Every other probe is left unchanged. Starts the
     // 3-iteration ping-pong in the buffer that already holds the converged
@@ -231,11 +239,6 @@ public:
     bool              IsValid() const { return m_Valid; }
     float             GetSpacing() const { return m_Spacing; }
     uint32_t          GetProbeCount() const { return m_ProbeCount; }
-    // Bumped every time RecordBake (re)establishes the grid — dims, spacing or
-    // gridMin. The UI's nearest-probe list keys its cache on this, so a re-bake
-    // with a different grid can never leave a list built against the old one.
-    // A counter, not a float compare: the grid identity is discrete.
-    uint32_t          GetGridRevision() const { return m_GridRevision; }
     DirectX::XMFLOAT3 GetGridMin() const { return m_GridMin; }
     uint32_t          GetDimX() const { return m_DimX; }
     uint32_t          GetDimY() const { return m_DimY; }
@@ -254,6 +257,10 @@ public:
     static constexpr uint32_t kMaxActiveProbes = 4096u;
     static constexpr uint32_t kActiveProbeNoSRV = 0xFFFFFFFFu;
     static constexpr float    kActiveFrustumMarginSpacings = 1.5f;
+    // Placement index labels. Closest in-radius probes, valid and dead.
+    // 256 * 5 digits stays well under DEBUG_TEXT_MAX_CHARS.
+    static constexpr uint32_t kMaxProbeIndexLabels = 256u;
+    static constexpr uint32_t kProbeIndexLabelNoSRV = 0xFFFFFFFFu;
 
     struct ProbeRegionQuery {
         DirectX::XMFLOAT3 center;
@@ -273,6 +280,20 @@ public:
     uint32_t          GetActiveProbeSRVIndex() const;
     void              RecordActiveProbeUpload(ID3D12GraphicsCommandList* cmdList);
 
+    // Closest probes inside `radius` of `center`, valid and dead, capped at
+    // kMaxProbeIndexLabels. A non-finite centre or radius, or a radius <= 0,
+    // clears the list.
+    uint32_t          CollectProbeIndexLabels(const DirectX::XMFLOAT3& center, float radius);
+    void              ClearProbeIndexLabels();
+    uint32_t          GetProbeIndexLabelCount() const { return (uint32_t)m_ProbeIndexLabelsCPU.size(); }
+    uint32_t          GetProbeIndexLabelSRVIndex() const;
+    void              RecordProbeIndexLabelUpload(ID3D12GraphicsCommandList* cmdList);
+    void              RecordProbeIndexLabels(ID3D12GraphicsCommandList* cmdList,
+                                             ID3D12RootSignature* rootSignature,
+                                             D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                             uint32_t dataUAVIdx, uint32_t glyphSRVIdx, float fontSize,
+                                             uint32_t backbufferWidth, uint32_t backbufferHeight);
+
     // CPU shadow. RecordProbeOffsetUpload copies it to the GPU buffer.
     // Returns false when probe is out of range, no buffer exists, or a
     // component is not finite. A request longer than the sphere is scaled
@@ -284,6 +305,14 @@ public:
     uint32_t          GetProbeOffsetSRVIndex() const;
     bool              HasProbeOffsets() const { return m_ProbeOffsets.resource != nullptr; }
     void              RecordProbeOffsetUpload(ID3D12GraphicsCommandList* cmdList);
+    bool              HasUnsavedProbeOffsets() const { return m_ProbeOffsetsUnsaved; }
+    uint32_t          CountNonZeroProbeOffsets() const;
+
+    // Sparse authored offsets: <exeDir>/Probes/<stem>_s<spacing>.probes.json.
+    // Load requires a matching grid and applies each entry through SetProbeOffset.
+    // Save writes only non-zero offsets. Neither call bakes.
+    bool              LoadProbeLayout(const std::string& modelPath);
+    bool              SaveProbeLayout(const std::string& modelPath);
     uint32_t          GetLitSRVIndex() const { return (uint32_t)m_LitProbes.srvIndex; }
     uint32_t          GetLitSkySRVIndex() const { return (uint32_t)m_LitProbesSky.srvIndex; }
     uint32_t          GetLitSunSRVIndex() const { return (uint32_t)m_LitProbesSun.srvIndex; }
@@ -337,8 +366,7 @@ public:
     static constexpr uint32_t kSkyAmbientMatrixNoSRV = 0xFFFFFFFFu;
 
     // True when the resident bake carries per-bin visibility. False before any
-    // bake, after a cache load from an older build, and after a bake whose
-    // visibility dispatch did not run.
+    // bake, and after a bake whose visibility dispatch did not run.
     bool              HasSkyVisBins() const { return m_SkyVisBinsValid; }
     // The SRV index of the per-bin visibility, or kSkyVisBinsNoSRV.
     uint32_t          GetSkyVisBinsSRVIndex() const
@@ -536,9 +564,9 @@ public:
     // itself and the view is black — by construction, not by failure.
     //
     // FRESHNESS. The balls are written by the bake and describe the grid it ran
-    // on. The Probes/ cache path restores a single final table instead of
-    // dispatching, so it never folds: HasEfbBalls() is then false and the view
-    // declines to draw, rather than differencing two absent balls.
+    // on. HasEfbBalls() is false before a bake and when the capture buffers
+    // could not be created, so the view declines to draw rather than
+    // differencing two absent balls.
     // ---------------------------------------------------------------------
     bool     HasEfbBalls() const { return m_EfbBallsValid; }
     // term is 0 .. kBakeIterations-1 (the UI's "Iteration" 1..3 minus 1).
@@ -564,8 +592,8 @@ public:
     // term's table IS the live response buffer; the earlier ones are the bake's
     // snapshots. Same sentinel and the same reason as GetEfbBallSRVIndex: no bake
     // has captured the terms, so the view must not index a descriptor that does
-    // not exist. On the Probes/ cache path the snapshots are never created, and
-    // m_EfbBallsValid stays false, so this returns the sentinel there too.
+    // not exist. When the capture buffers were not created, m_EfbBallsValid
+    // stays false, so this returns the sentinel there too.
     uint32_t GetEfbTermSRVIndex(uint32_t term) const
     {
         if (!m_EfbBallsValid || term >= kBakeIterations)
@@ -813,83 +841,11 @@ public:
     // has not run), or an index at or past the probe count (the grid shrank).
     enum class ProbeMetaStatus { Ok, NoReadback, ProbeOutOfRange, MapFailed };
 
-    // One row of FindNearestValidProbes below.
-    struct NearestProbe
-    {
-        uint32_t          index  = 0; // probe index = x + y*dimX + z*dimX*dimY
-        uint32_t          cellX  = 0;
-        uint32_t          cellY  = 0;
-        uint32_t          cellZ  = 0;
-        DirectX::XMFLOAT3 center = { 0.0f, 0.0f, 0.0f }; // world position of the probe centre
-        float             distance = 0.0f;               // metres from the query point
-    };
-
-    // The k VALID probes nearest to a world point, ASCENDING by distance. Writes
-    // at most k rows to out and returns how many it wrote.
-    //
-    // This serves the UI's "probes near the camera" list, which answers "which
-    // probe index am I standing in?" without the user having to derive an index
-    // from coordinates.
-    //
-    // ONE Map of the meta readback covers the whole scan. ReadProbeMeta maps and
-    // unmaps per call, so a per-probe loop over it would map and unmap up to
-    // kMaxProbeCount (128K) times — that is the only reason this is a function
-    // and not a loop at the call site.
-    //
-    // With no meta readback (the bake has not run) it writes 0 rows: an
-    // unverified probe is not offered as valid.
-    //
-    // Valid means meta bit 0 (BAKED_GI_META_VALID), the same bit the placement
-    // view and LogBakeStats read.
-    //
-    // The cell->world formula is the one the debug overlay uses
-    // (BakedGIProbeCellPos, BakedGI_Debug.hlsl:120): gridMin + cell * spacing,
-    // with cell (0,0,0) at gridMin. The CPU computes gridMin, dims and spacing at
-    // bake time and passes them to the shaders, so the CPU is the authority and
-    // the shader is the mirror — this is not a second source of truth.
-    uint32_t FindNearestValidProbes(const DirectX::XMFLOAT3& point, uint32_t k,
-                                    std::vector<NearestProbe>& out) const;
-
-    // ---------------------------------------------------------------------
-    // Probe disk cache switch. STILL OFF, and the reason is unchanged.
-    //
-    // While it is false:
-    //   - RecordBake never calls TryLoadCache, so every RecordBake re-runs the
-    //     dispatches instead of restoring a Probes/ file. That is what makes a
-    //     bake-shader edit take effect without deleting a stale cache file.
-    //   - Renderer::BakeGIProbes skips RecordCacheReadback and WriteCacheFile, so
-    //     no Probes/ file is written and the sun-table hash line never prints.
-    //
-    // CONSEQUENCE FOR THE VERSION-3 FORMAT: the round-trip test cannot run while
-    // this is false. Set it to true, bake twice, and compare the two
-    // "[BakedGI] sun table ..." FNV1a64 lines. That switch is a separate decision
-    // from the format itself, so it is left as the human set it.
-    static constexpr bool kProbeCacheEnabled = false;
-
-    // Disk cache (Probes/ — the ShaderCache pattern).
-    //
-    // After a bake, FOUR outputs are read back on the same list
-    // (RecordCacheReadback, before executing) and written to
-    // <exeDir>/Probes/<stem>_s<spacing>.probebin after the sync (WriteCacheFile):
-    //   1. the 16-record response table,
-    //   2. the meta words,
-    //   3. the visibility moments,
-    //   4. the per-probe SUN table, all 17 hour states, appended.
-    // One file for all 17 states, which is the human's decision. Section 4 costs
-    // 17 x 9 float4 x 16 B = 2448 B for each probe.
-    //
-    // A later RecordBake with the same grid config, the same state count and the
-    // same latitude restores the state with plain buffer copies instead of 51
-    // dispatches — check LoadedFromCache() after RecordBake to know which ran.
-    bool RecordCacheReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList);
-    void WriteCacheFile(const std::string& scenePath);
-    bool LoadedFromCache() const { return m_LoadedFromCache; }
-
 private:
-    // Shared by the bake and the cache-load paths: (re)creates the eight
-    // probe buffers for the current grid (dims/spacing/probeCount members),
-    // including the per-probe sun response pair. There is no variant that skips
-    // the sun: the fold always has two hour states to interpolate.
+    // (Re)creates the probe buffers for the current grid
+    // (dims/spacing/probeCount members), including the per-probe sun response
+    // pair. There is no variant that skips the sun: the fold always has two
+    // hour states to interpolate.
     bool CreateProbeBuffers();
     // Scales offset onto the kProbeOffsetLimit sphere. Returns true when it moved.
     bool ClampProbeOffset(DirectX::XMFLOAT3& offset) const;
@@ -905,15 +861,6 @@ private:
     // record-copy-record pattern needs, exactly as the ray-debug dump's stored
     // table copy does.
     void SnapshotResponseTable(ID3D12GraphicsCommandList* cmdList, uint32_t src, uint32_t snapshot);
-    // Restores the bake outputs from the Probes/ cache (a matching header).
-    // Called inside RecordBake after the grid is computed; on a hit RecordBake
-    // returns true immediately.
-    //
-    // The cache holds five sections: raw sky, final meta, visibility, raw sun,
-    // and the per-bin sky visibility (option A — the fetch-side ambient reads
-    // it, so the cache restores it).
-    bool TryLoadCache(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
-                      const std::string& scenePath);
 
     // Ping-pong transport table: probeCount x kDirections x kResponseFloat4s float4s.
     GPUBuffer m_Response[2];
@@ -932,6 +879,7 @@ private:
     GPUBuffer m_ProbeOffsetUpload;  // upload heap, persistently mapped
     std::vector<DirectX::XMFLOAT4> m_ProbeOffsetsCPU;
     bool      m_ProbeOffsetsDirty = false;
+    bool      m_ProbeOffsetsUnsaved = false;
 
     // Sorted probe indices for the camera region. Capacity is kMaxActiveProbes,
     // created with the probe buffers. The debug view binary-searches it.
@@ -939,11 +887,14 @@ private:
     GPUBuffer m_ActiveProbeUpload;
     std::vector<uint32_t> m_ActiveProbesCPU;
     bool      m_ActiveProbesDirty = false;
+    GPUBuffer m_ProbeIndexLabels;
+    GPUBuffer m_ProbeIndexLabelUpload;
+    std::vector<uint32_t> m_ProbeIndexLabelsCPU;
+    bool      m_ProbeIndexLabelsDirty = false;
     // Per-bin sky visibility (option A): the open-ray fraction of each of the
     // 16 fold bins, 16 floats for each probe. Written by the visibility
     // dispatch (groupshared counters over the same 1024 rays), so it shares
-    // the moments' lifecycle. The cache format v8 carries a bin section, so a
-    // cache load RESTORES this one. (The raw SH9 sky-visibility field that
+    // the moments' lifecycle. (The raw SH9 sky-visibility field that
     // once lived here is retired — 2026-11-06.)
     GPUBuffer m_SkyVisBins;
     bool      m_SkyVisBinsValid = false;
@@ -963,8 +914,6 @@ private:
     float     m_Spacing = 1.0f;
     uint32_t  m_DimX = 0, m_DimY = 0, m_DimZ = 0, m_ProbeCount = 0;
     DirectX::XMFLOAT3 m_GridMin = { 0.0f, 0.0f, 0.0f };
-    uint32_t  m_GridRevision = 0; // bumped where RecordBake establishes the grid
-
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_BakePSO;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_VisBakePSO; // step-3 depth-moment visibility bake
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_UpdatePSO;
@@ -975,8 +924,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_RayDebugPSO;  // on-demand ray-debug re-trace (compute)
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_IterFoldPSO;  // per-term response-ball fold (compute, debug)
     Microsoft::WRL::ComPtr<ID3D12Resource> m_MetaReadback; // per-bake validity stats readback
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_CacheReadback; // per-bake serialization readback (response|meta|vis)
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_CacheUpload;   // cache-load staging — must outlive the recorded list
     Microsoft::WRL::ComPtr<ID3D12Resource> m_RayDebugReadback; // CPU: debug buffer | stored table
     GPUBuffer m_RayDebugBuf;                                   // GPU: records + re-accumulated table
     uint32_t m_RayDebugProbe = 0;
@@ -1016,7 +963,6 @@ private:
     // direction has no feedback-dominated ray".
     mutable std::vector<RayCandidate> m_RayCandidates[kDirections];
     mutable uint32_t m_RayCandidateDirs = 0u;
-    bool m_LoadedFromCache = false;
 
     // Photon map (first-bounce sun deposits, debug-first). The buffers are
     // (re)created by every RecordPhotonEmit; CreateStructuredBuffer reuses the
@@ -1038,6 +984,7 @@ private:
     bool     m_PhotonIdxValid = false;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_PhotonCountReadback;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_PhotonEmitPSO;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_ProbeIndexLabelPSO; // Placement nearby index labels
     bool     m_PhotonValid = false;
     uint32_t m_PhotonTotal = 0;      // Σ min(count, cap) — set by LogPhotonStats
     uint32_t m_PhotonSunState = 0;

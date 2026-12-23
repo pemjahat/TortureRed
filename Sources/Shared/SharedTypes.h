@@ -1300,6 +1300,20 @@ struct DepthReadoutParams {
     uint  MaxLabels;        // Cap on labels emitted per frame
 };
 
+// Placement probe-index labels — root constants b2 (param 12).
+// CPU already kept the closest in-radius probes. The producer reads that
+// list, projects lattice+offset, and appends digits to the debug-text buffer.
+struct BakedGIProbeIndexLabelParams {
+    uint  DataUAVIdx;         // Debug text render-data UAV
+    uint  GlyphSRVIdx;        // StructuredBuffer<DebugGlyph>
+    float FontSize;           // Native font size in pixels
+    float BackbufferWidth;
+    float BackbufferHeight;
+    uint  LabelCount;         // Entries in the nearby-probe index list
+    uint  MetaSRVIdx;         // Per-probe validity bits
+    uint  ProbeIndexSRVIdx;   // StructuredBuffer<uint> nearby probe indices
+};
+
 // =============================================================================
 // Two-Pass Occlusion Culling — constants shared by CullInstancesCS / CullMeshletsCS
 // =============================================================================

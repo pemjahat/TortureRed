@@ -47,11 +47,9 @@
 // self-check compares the FINAL table only.
 //
 // VERSION GATE. The bake and the replay ship in one binary, so a resident
-// table always matches this sampler. The persisted path is the Probes/ cache,
-// and the guided sampler bumps kProbeCacheVersion, so an old file is REJECTED
-// at load. If any other path ever leaves a stale table resident, the
-// self-check reports MISMATCH loudly — that is the gate working, not a
-// defect to silence.
+// table always matches this sampler. If any path ever leaves a stale table
+// resident, the self-check reports MISMATCH loudly — that is the gate
+// working, not a defect to silence.
 //
 // ONE DELTA SOURCE at a time, chosen by RayDbg.source. The bake writes two tables
 // for each probe: the sky quadrature (16 fibonacci bins, stride

@@ -99,7 +99,8 @@ public:
     // interpolate. The state directions come from
     // BakedGI::SunDirectionAtHourCPU, not from a caller argument: the sun is the
     // hour, so a live direction must not reach the bake.
-    bool BakeGIProbes(class Model* model, float spacing, bool preserveOffsets = false);
+    bool BakeGIProbes(class Model* model, float spacing,
+                      BakedGI::ProbeOffsetBakeMode offsetMode = BakedGI::ProbeOffsetBakeMode::LoadFromDisk);
     // Rebake one probe on a synced GPU. Every other probe is left unchanged.
     bool RebakeSingleGIProbe(class Model* model, uint32_t probeIndex);
     // Copies a dirty probe-offset shadow onto the GPU. No-op when nothing changed.
@@ -135,6 +136,8 @@ public:
                                  const LightConstants& sun, float giHour,
                                  uint32_t singleProbeIndex = BakedGI::kSingleProbeNone);
     void DrawBakedGIProbeDebug(class Model* model, const FrameConstants& frame, uint32_t outputWidth, uint32_t outputHeight);
+    void UploadBakedGIProbeIndexLabels();
+    void DispatchBakedGIProbeIndexLabels(uint32_t backbufferWidth, uint32_t backbufferHeight);
     BakedGI& GetBakedGI() { return m_BakedGI; }
 
     // DDGI (indirect method 3) — a runtime octahedral irradiance probe volume.

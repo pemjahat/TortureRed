@@ -787,8 +787,8 @@ void Renderer::CreateRootSignature()
     // OccludedRectDrawParams, DepthReadoutParams, CullStatsParams, CullStatsCopyParams,
     // DDGIParams (30 DWORDs — the largest consumer of this slot).
     // BakedGIRayDebugParams (18 DWORDs), BakedGIIterFoldParams (3 DWORDs), and
-    // BakedGIPhotonEmitParams (26 DWORDs) are smaller than DDGIParams. They do
-    // not change the slot size.
+    // BakedGIPhotonEmitParams (26 DWORDs) and BakedGIProbeIndexLabelParams
+    // (8 DWORDs) are smaller than DDGIParams. They do not change the slot size.
     constexpr size_t kParam12Max = std::max(sizeof(IrCacheBindlessIndices),
         std::max(sizeof(MeshletDebugParams), std::max(sizeof(BakedGIBakeParams),
         std::max(sizeof(BakedGIUpdateParams), std::max(sizeof(BakedGIVisParams),
@@ -1088,7 +1088,7 @@ void Renderer::CreateBakedGIPipelines()
     m_BakedGI.CreatePipelines(m_Device.Get(), m_RootSignature.Get());
 }
 
-bool Renderer::BakeGIProbes(Model* model, float spacing, bool preserveOffsets)
+bool Renderer::BakeGIProbes(Model* model, float spacing, BakedGI::ProbeOffsetBakeMode offsetMode)
 {
     if (!m_RayTracingSupported || !model)
         return false;
@@ -1106,28 +1106,12 @@ bool Renderer::BakeGIProbes(Model* model, float spacing, bool preserveOffsets)
                                     model->GetDrawNodeBufferAddress(),
                                     model->GetGlobalIndexBufferAddress(),
                                     model->GetGlobalVertexBufferAddress(),
-                                    spacing, preserveOffsets);
+                                    spacing, offsetMode);
     if (ok)
-    {
-        // Probe disk cache — off while BakedGI::kProbeCacheEnabled is false.
-        // Nothing is serialized, so nothing is written back either.
-        if constexpr (BakedGI::kProbeCacheEnabled)
-        {
-            if (!m_BakedGI.LoadedFromCache())
-                m_BakedGI.RecordCacheReadback(m_Device.Get(), m_CommandList.Get()); // serialize readback rides the same list
-        }
-        m_BakedGI.RecordMetaReadback(m_Device.Get(), m_CommandList.Get()); // stats readback (also on cache load)
-    }
+        m_BakedGI.RecordMetaReadback(m_Device.Get(), m_CommandList.Get());
     ExecuteCommandList(); // close + execute + WaitForPreviousFrame
     if (ok)
-    {
-        if constexpr (BakedGI::kProbeCacheEnabled)
-        {
-            if (!m_BakedGI.LoadedFromCache())
-                m_BakedGI.WriteCacheFile(model->GetSourcePath());
-        }
         m_BakedGI.LogBakeStats();
-    }
     return ok;
 }
 
@@ -1165,6 +1149,18 @@ void Renderer::UploadBakedGIProbeOffsets()
 void Renderer::UploadBakedGIActiveProbes()
 {
     m_BakedGI.RecordActiveProbeUpload(m_CommandList.Get());
+}
+
+void Renderer::UploadBakedGIProbeIndexLabels()
+{
+    m_BakedGI.RecordProbeIndexLabelUpload(m_CommandList.Get());
+}
+
+void Renderer::DispatchBakedGIProbeIndexLabels(uint32_t backbufferWidth, uint32_t backbufferHeight)
+{
+    m_BakedGI.RecordProbeIndexLabels(m_CommandList.Get(), m_RootSignature.Get(), m_FrameCB.gpuAddress,
+                                     GetDebugRenderDataUAVIndex(), GetDebugGlyphSRVIndex(), GetDebugFontSize(),
+                                     backbufferWidth, backbufferHeight);
 }
 
 bool Renderer::PhotonBakeGI(Model* model, uint32_t sunState, uint32_t raysPerAxis)

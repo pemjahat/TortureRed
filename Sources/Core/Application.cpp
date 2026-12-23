@@ -697,6 +697,10 @@ void Application::Update(float deltaTime)
             m_FrameConstants.bakedGIActiveProbeSRVIndex = BakedGI::kActiveProbeNoSRV;
             m_FrameConstants.bakedGIActiveProbeCount = 0;
         }
+        if (m_BakedGIDebugView == 1 && m_ProbeIndexLabels && gi.IsValid())
+            gi.CollectProbeIndexLabels(m_Camera.GetPosition(), m_BakedGIActiveRadius);
+        else
+            gi.ClearProbeIndexLabels();
         // Photon map (view 10). Published from the RESIDENT map's getters, the
         // same contract as the ray-debug fields: a label or a dot cannot
         // describe a state the deposits do not come from. No map publishes the
@@ -1031,7 +1035,8 @@ void Application::Render()
         // The sun states are baked for every hour, so the bake needs no direction
         // from the UI: each state's direction comes from
         // BakedGI::SunDirectionAtHourCPU and the RNG seed from the state index.
-        const bool baked = m_Renderer.BakeGIProbes(&m_Model, m_BakedGISpacing);
+        const bool baked = m_Renderer.BakeGIProbes(&m_Model, m_BakedGISpacing, m_PendingGIProbeOffsetMode);
+        m_PendingGIProbeOffsetMode = BakedGI::ProbeOffsetBakeMode::LoadFromDisk;
         // Trigger 2: a completed bake rewrote the tables, so the resident lit
         // table describes the previous one. Fold again on the next opportunity.
         // A failed bake leaves the tables alone, and the fold gate already checks
@@ -1154,6 +1159,7 @@ void Application::Render()
     m_Renderer.BeginFrame();
     m_Renderer.UploadBakedGIProbeOffsets();
     m_Renderer.UploadBakedGIActiveProbes();
+    m_Renderer.UploadBakedGIProbeIndexLabels();
 
     MICROPROFILE_SCOPEI("Render", "FrameCpu", MP_RED);
     MICROPROFILE_SCOPEGPUI("FrameGpu", MP_RED);
@@ -1842,13 +1848,27 @@ void Application::Render()
         (m_BakedGIDebugView != 0 || m_FrameConstants.bakedGILeakDebug != 0))
         m_Renderer.DrawBakedGIProbeDebug(&m_Model, m_FrameConstants, m_OutputWidth, m_OutputHeight);
 
+    const bool probeIndexLabels =
+        !usePathTracingFrame &&
+        m_BakedGIDebugView == 1 &&
+        m_ProbeIndexLabels &&
+        m_FrameConstants.bakedGIMode != 0 &&
+        m_FrameConstants.bakedGIValid != 0;
+    if (probeIndexLabels)
+    {
+        GPU_MARKER(cmdList, L"Probe Index Labels");
+        m_Renderer.DispatchBakedGIProbeIndexLabels(m_OutputWidth, m_OutputHeight);
+    }
+
     // DDGI debug overlay — same post-composite slot as the probe overlay above.
     if (!usePathTracingFrame && m_FrameConstants.ddgiMode != 0 &&
         m_FrameConstants.ddgiValid != 0 && m_DDGIDebugView != 0)
         m_Renderer.DrawDDGIDebug(m_FrameConstants, m_OutputWidth, m_OutputHeight);
 
-    // GPU on-screen debug text/lines — draw on top of the final image, under ImGui
-    if (m_DebugScreenText)
+    // GPU on-screen debug text/lines — draw on top of the final image, under ImGui.
+    // Placement probe-index labels rasterize here even when the HZB master
+    // switch is off, so the Placement checkbox is enough to see them.
+    if (m_DebugScreenText || probeIndexLabels)
     {
         GPU_MARKER(cmdList, L"Debug Text Overlay");
         m_Renderer.RenderDebugTextOverlay(m_Renderer.GetFrameGPUAddress(),
@@ -2290,7 +2310,10 @@ void Application::RenderImGui()
                     // existing bake needs nothing at all: the hour never
                     // invalidates it because all 17 states are resident.
                     if (!m_Renderer.GetBakedGI().HasSunResponseFor(m_GIHour))
+                    {
                         m_PendingGIProbeBake = true;
+                        m_PendingGIProbeOffsetMode = BakedGI::ProbeOffsetBakeMode::LoadFromDisk;
+                    }
                 }
                 // DDGI is deliberately NOT re-fitted here. Its grid depends on the
                 // scene bounds, not on the method, so a valid grid is already
@@ -2366,11 +2389,59 @@ void Application::RenderImGui()
                     ImGui::SetTooltip("Grid spacing used by the next \"Rebuild GI Probes\" (auto-grows to fit the probe cap).");
 
                 if (ImGui::Button("Rebuild GI Probes"))
+                {
                     m_PendingGIProbeBake = true;
+                    m_PendingGIProbeOffsetMode = BakedGI::ProbeOffsetBakeMode::PreserveInMemory;
+                }
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Re-bake the transport tables. Voids the photon map: its deposit\n"
                                       "grid keys on the probe grid, so press \"Bake Photon Map\" again\n"
-                                      "after a rebuild.");
+                                      "after a rebuild. Keeps in-memory probe offsets when the grid is unchanged.");
+
+                {
+                    BakedGI& gi = m_Renderer.GetBakedGI();
+                    ImGui::InputInt("Offset Probe Index", &m_ProbeOffsetEditIndex);
+                    ImGui::InputFloat3("Probe Offset", m_ProbeOffsetEdit);
+                    const bool canEdit = gi.IsValid();
+                    if (!canEdit)
+                        ImGui::BeginDisabled();
+                    if (ImGui::Button("Apply Probe Offset"))
+                    {
+                        const uint32_t probe = (uint32_t)std::max(0, m_ProbeOffsetEditIndex);
+                        DirectX::XMFLOAT3 applied = {};
+                        bool clamped = false;
+                        if (gi.SetProbeOffset(probe, { m_ProbeOffsetEdit[0], m_ProbeOffsetEdit[1], m_ProbeOffsetEdit[2] },
+                                              &applied, &clamped))
+                        {
+                            m_ProbeOffsetEdit[0] = applied.x;
+                            m_ProbeOffsetEdit[1] = applied.y;
+                            m_ProbeOffsetEdit[2] = applied.z;
+                            m_RebakeProbeIndex = (int)probe;
+                            m_PendingPartialGIBake = true;
+                            if (clamped)
+                                std::cout << "[BakedGI] Probe " << probe << " offset clamped to the 0.45 spacing sphere" << std::endl;
+                        }
+                    }
+                    if (!canEdit)
+                        ImGui::EndDisabled();
+                    if (ImGui::Button("Save Probe Offsets"))
+                        gi.SaveProbeLayout(m_Model.GetSourcePath());
+                    ImGui::SameLine();
+                    if (ImGui::Button("Reload Probe Offsets"))
+                    {
+                        m_PendingGIProbeBake = true;
+                        m_PendingGIProbeOffsetMode = BakedGI::ProbeOffsetBakeMode::LoadFromDisk;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Reset Probe Offsets"))
+                    {
+                        m_PendingGIProbeBake = true;
+                        m_PendingGIProbeOffsetMode = BakedGI::ProbeOffsetBakeMode::Zero;
+                    }
+                    ImGui::Text("Offsets: %u non-zero%s",
+                                gi.CountNonZeroProbeOffsets(),
+                                gi.HasUnsavedProbeOffsets() ? " (unsaved)" : "");
+                }
 
                 ImGui::SetNextItemWidth(180.f);
                 ImGui::SliderFloat("Active Radius (m)", &m_BakedGIActiveRadius, 0.5f, 20.0f, "%.2f");
@@ -2385,7 +2456,7 @@ void Application::RenderImGui()
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Probe index for \"Rebake Probe\".\n"
                                       "Index = x + y*dimX + z*dimX*dimY.\n"
-                                      "Read nearby indices from Active Region or \"Probes Near Camera\".");
+                                      "Read nearby indices from Placement with Probe Index Labels.");
                 {
                     const bool canPartial = m_Renderer.GetBakedGI().IsValid();
                     if (!canPartial)
@@ -2464,8 +2535,8 @@ void Application::RenderImGui()
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Probe index for the ray-debug dump.\n"
                                       "Index = x + y*dimX + z*dimX*dimY, clamped to the grid.\n"
-                                      "Do not derive this by hand: read it off \"Probes Near Camera\"\n"
-                                      "below, whose rows set this field and dump in one click.\n"
+                                      "Do not derive this by hand: read it off Placement with\n"
+                                      "Probe Index Labels enabled.\n"
                                       "The dump re-traces the 64 gather rays of this probe's selected\n"
                                       "delta source and prints the 64-ray ranking and a self-check\n"
                                       "that compares the re-trace with the stored record.\n"
@@ -2540,124 +2611,6 @@ void Application::RenderImGui()
                     }
                 }
 
-                // --- Probes near the camera ---
-                // The answer to "which probe index am I standing in?". The index
-                // is read off a list instead of being derived from coordinates,
-                // and a row click selects AND dumps in one step.
-                ImGui::Separator();
-                ImGui::Text("Probes Near Camera");
-                {
-                    BakedGI& nearGI = m_Renderer.GetBakedGI();
-                    const DirectX::XMFLOAT3 camPos = m_Camera.GetPosition();
-                    const float spacing = nearGI.GetSpacing();
-
-                    // A re-bake changes the grid under the list. The revision is a
-                    // counter, so this test cannot miss a rebuild the way a float
-                    // compare can.
-                    if (nearGI.GetGridRevision() != m_NearestProbesGridRev)
-                    {
-                        m_NearestProbesValid   = false;
-                        m_NearestProbesGridRev = nearGI.GetGridRevision();
-                    }
-
-                    ImGui::SetNextItemWidth(60.f);
-                    if (ImGui::InputInt("Rows", &m_NearestProbeRows, 1, 4))
-                        m_NearestProbesValid = false; // the row count changed the query
-                    if (m_NearestProbeRows < 1)  m_NearestProbeRows = 1;
-                    if (m_NearestProbeRows > 32) m_NearestProbeRows = 32;
-                    if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("How many of the nearest VALID probes to list.\n"
-                                          "Only probes whose bake meta bit says valid are candidates,\n"
-                                          "so an invalid (dead) probe is never offered.");
-
-                    ImGui::SameLine();
-                    if (ImGui::Button("Refresh"))
-                        m_NearestProbesValid = false;
-                    if (ImGui::IsItemHovered())
-                        ImGui::SetTooltip("Recompute now. The list also recomputes itself, but only\n"
-                                          "after the camera has moved about one probe spacing: a list\n"
-                                          "that re-sorts every frame cannot be clicked.");
-
-                    // Rebuild only when stale. The trigger is the plain distance
-                    // the camera has moved since the build, not a per-frame
-                    // recompute, so the rows hold still long enough to click.
-                    const float rebuildDist = (spacing > 0.0f) ? spacing : 1.0f;
-                    const float mdx = camPos.x - m_NearestProbesOrigin.x;
-                    const float mdy = camPos.y - m_NearestProbesOrigin.y;
-                    const float mdz = camPos.z - m_NearestProbesOrigin.z;
-                    const float moved2 = mdx * mdx + mdy * mdy + mdz * mdz;
-                    if (!m_NearestProbesValid || moved2 > rebuildDist * rebuildDist)
-                    {
-                        nearGI.FindNearestValidProbes(camPos, (uint32_t)m_NearestProbeRows, m_NearestProbes);
-                        m_NearestProbesOrigin = camPos;
-                        m_NearestProbesValid  = true;
-                    }
-
-                    if (m_NearestProbes.empty())
-                    {
-                        ImGui::TextDisabled("No valid probe to list: the bake has not run, or no "
-                                            "probe is valid.");
-                    }
-                    else
-                    {
-                        // Stretch sizing, four columns: the panel is often narrow, and a
-                        // six-column fixed table would clip the numbers off the right edge.
-                        // The detail that does not fit (centre position, spacings) moves to
-                        // the per-row tooltip instead of being dropped.
-                        const ImGuiTableFlags nearFlags = ImGuiTableFlags_BordersInnerV |
-                                                          ImGuiTableFlags_RowBg |
-                                                          ImGuiTableFlags_SizingStretchProp;
-                        if (ImGui::BeginTable("##nearestProbes", 4, nearFlags))
-                        {
-                            ImGui::TableSetupColumn("#",       ImGuiTableColumnFlags_WidthFixed, 24.f);
-                            ImGui::TableSetupColumn("Index",   ImGuiTableColumnFlags_WidthFixed, 48.f);
-                            ImGui::TableSetupColumn("Cell (x,y,z)");
-                            ImGui::TableSetupColumn("Dist (m)", ImGuiTableColumnFlags_WidthFixed, 60.f);
-                            ImGui::TableHeadersRow();
-
-                            for (size_t i = 0; i < m_NearestProbes.size(); ++i)
-                            {
-                                const BakedGI::NearestProbe& np = m_NearestProbes[i];
-                                ImGui::TableNextRow();
-                                ImGui::TableSetColumnIndex(0);
-                                const std::string rowId = std::to_string(i + 1u);
-                                // The row matching the current dump index reads as selected, so
-                                // the list and the "Ray Debug Probe" field above agree.
-                                const bool isCurrent =
-                                    (np.index == (uint32_t)std::max(0, m_RayDebugProbeIndex));
-                                if (ImGui::Selectable(rowId.c_str(), isCurrent,
-                                                      ImGuiSelectableFlags_SpanAllColumns))
-                                {
-                                    m_RayDebugProbeIndex = (int)np.index;
-                                    m_PendingRayDebug    = true; // pick and dump in one step
-                                }
-                                if (ImGui::IsItemHovered())
-                                    ImGui::SetTooltip("Click to set \"Ray Debug Probe\" to %u and dump it now —\n"
-                                                      "the same dump the button above runs, in one step.\n"
-                                                      "Cell (%u,%u,%u), centre (%.2f, %.2f, %.2f) m.\n"
-                                                      "Distance %.2f m = %.2f probe spacings.\n"
-                                                      "Index = x + y*dimX + z*dimX*dimY, the same convention as\n"
-                                                      "the field above and the probe the Ray Fan draws.",
-                                                      np.index, np.cellX, np.cellY, np.cellZ,
-                                                      np.center.x, np.center.y, np.center.z,
-                                                      np.distance,
-                                                      (spacing > 1e-6f) ? np.distance / spacing : 0.0f);
-                                ImGui::TableSetColumnIndex(1);
-                                ImGui::Text("%u", np.index);
-                                ImGui::TableSetColumnIndex(2);
-                                ImGui::Text("%u,%u,%u", np.cellX, np.cellY, np.cellZ);
-                                ImGui::TableSetColumnIndex(3);
-                                ImGui::Text("%.2f", np.distance);
-                            }
-                            ImGui::EndTable();
-                        }
-                        if (ImGui::IsItemHovered())
-                            ImGui::SetTooltip("The nearest valid probes to the camera, ascending by distance.\n"
-                                              "Only probes the bake meta marks valid are listed.\n"
-                                              "Distances are from the camera position at the last rebuild:\n"
-                                              "fly, then press Refresh (or move a full spacing) to re-sort.");
-                    }
-                }
                 ImGui::Separator();
 
                 // The 16 sun-direction boxes are the Ray Fan's DeltaDirections
@@ -2775,6 +2728,17 @@ void Application::RenderImGui()
                                       "RED = backface hit (normal points along the ray). GREEN = miss or frontface.\n"
                                       "DEAD_BACKFACE when at least 8 of the 32 rays are red. Live retrace, no dump.\n"
                                       "X-RAY: this view skips the depth test.");
+
+                if (m_BakedGIDebugView == 1)
+                {
+                    ImGui::Checkbox("Probe Index Labels", &m_ProbeIndexLabels);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Print the probe index on nearby Placement cubes.\n"
+                                          "Uses Active Radius. Digits are black so they stay readable\n"
+                                          "on the green and red Placement cubes.\n"
+                                          "Keeps the closest 256 probes so the overlay stays readable.");
+                    ImGui::Text("%u nearby probe labels", m_Renderer.GetBakedGI().GetProbeIndexLabelCount());
+                }
 
                 if (m_BakedGIDebugView == 12)
                 {
@@ -3273,7 +3237,10 @@ void Application::RenderImGui()
                     // bake yet" net, and a pending request needs no guard because
                     // setting it twice is idempotent.
                     if (!wasGIEnabled)
+                    {
                         m_PendingGIProbeBake = true;
+                        m_PendingGIProbeOffsetMode = BakedGI::ProbeOffsetBakeMode::LoadFromDisk;
+                    }
                 }
             }
             else if (m_IndirectGIMethod == kIndirectMethodDDGI)

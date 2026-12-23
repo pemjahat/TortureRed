@@ -85,14 +85,18 @@ private:
     bool m_CullStatsOverlay        = false;  // Meshlet culling stats on-screen table
     float m_BakedGISpacing      = 1.0f;  // BakedGI probe grid spacing (m) — used at the next rebuild
     bool  m_PendingGIProbeBake  = false; // BakedGI bake request (auto-set after scene load / Rebuild button)
+    BakedGI::ProbeOffsetBakeMode m_PendingGIProbeOffsetMode = BakedGI::ProbeOffsetBakeMode::LoadFromDisk;
     bool  m_PendingPartialGIBake = false; // Rebake one probe index
     int   m_RebakeProbeIndex     = 0;     // Probe index for "Rebake Probe"
+    int   m_ProbeOffsetEditIndex = 0;     // Probe index for the offset editor
+    float m_ProbeOffsetEdit[3]   = { 0.0f, 0.0f, 0.0f };
     // Multithreaded-rendering RESEARCH switch: record the sky/fold/DDGI chunk
     // on a worker command list in parallel with the main thread's frame
     // recording (Application::Render, the "ChunkB" block). Off by default —
     // the single-threaded path is the shipped behaviour.
     bool  m_MultithreadedRecording = false;
     bool  m_MTWorkerSubmitted      = false; // a worker chunk is in flight this frame
+    bool  m_ProbeIndexLabels    = false; // Placement: print nearby probe indices
     int   m_BakedGIDebugView    = 0;     // Probe debug overlay: 0 off, 1 placement, 2 lit irradiance,
                                          // 3 RETIRED (was sky visibility; gone with SkyVisSH, 2026-11-06),
                                          // 4 unused, 5 lit sky source, 6 lit sun source,
@@ -178,20 +182,6 @@ private:
     // two cannot disagree. No value here ever triggers a dump or a bake.
     int   m_BakedGIRayDebugSkyDir  = 0;
 
-    // "Probes Near Camera" list — the answer to "which probe index am I standing
-    // in?". Filled by BakedGI::FindNearestValidProbes from the live camera
-    // position, ascending by distance. A row click sets m_RayDebugProbeIndex and
-    // raises m_PendingRayDebug, so one click picks and dumps.
-    //
-    // The list is CACHED, not rebuilt every frame: rows that re-sort every frame
-    // cannot be clicked. It is rebuilt when the camera has moved more than one
-    // probe spacing since the build, when the grid revision changes (a re-bake),
-    // when the row count changes, or on the Refresh button.
-    std::vector<BakedGI::NearestProbe> m_NearestProbes;
-    int      m_NearestProbeRows       = 8;     // rows to list (1..32)
-    bool     m_NearestProbesValid     = false; // false forces a rebuild
-    uint32_t m_NearestProbesGridRev   = 0;     // grid revision the list was built against
-    DirectX::XMFLOAT3 m_NearestProbesOrigin = { 0.0f, 0.0f, 0.0f }; // camera position it was built from
     float m_DDGISpacing         = 2.0f;  // DDGI probe grid spacing (m) — used at the next rebuild
     bool  m_PendingDDGISetup    = false; // DDGI grid setup request (auto-set after scene load / Rebuild button)
     int   m_DDGIDebugView       = 0;     // DDGI debug overlay: 0 off, 1 irradiance, 2 probe states, 3 depth

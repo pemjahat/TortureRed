@@ -9,12 +9,17 @@
 #include <fstream>
 #include <filesystem>
 #include <cstring>
+#include <cstdlib>
 #include <cmath>
 #include <algorithm>
 #include <utility>
 #include <vector>
 #include <cstddef>
 #include <cassert>
+#include <sstream>
+
+#define JSMN_HEADER
+#include <jsmn.h>
 
 // =============================================================================
 // Root-constant offset guards (C++ side only).
@@ -73,6 +78,8 @@ static_assert(offsetof(BakedGIRayDebugParams, sunState)        == 60, "ray-debug
 static_assert(offsetof(BakedGIRayDebugParams, source)          == 64, "ray-debug params: source moved");
 static_assert(offsetof(BakedGIRayDebugParams, probeOffsetSRVIdx) == 68, "ray-debug params: probe offset SRV moved");
 static_assert(sizeof(BakedGIRayDebugParams)                    == 72, "ray-debug params: size changed");
+static_assert(sizeof(BakedGIProbeIndexLabelParams)             == 32, "probe-index label params: size changed");
+static_assert(sizeof(BakedGIProbeIndexLabelParams) <= sizeof(DDGIParams), "probe-index label params exceed root slot 12");
 
 static_assert(offsetof(FrameConstants, bakedGIUseFilled)       == 1168, "runtime FILLED flag moved");
 // The two ray-debug source fields are appended after the last 4-byte scalar,
@@ -168,91 +175,130 @@ static_assert(BakedGI::kPhotonNoSRV == 0xFFFFFFFFu, "photon map: sentinel change
 static_assert(BakedGI::kBakeIterations >= 2, "guided gather: the replay needs the final iteration guided");
 
 // =============================================================================
-// Probes/ disk cache — the ShaderCache pattern applied to the bake outputs.
+// Authored probe offsets — sparse JSON beside the executable.
 // =============================================================================
 namespace
 {
 
-constexpr uint32_t kProbeCacheMagic   = 0x42504744; // 'BGPD'
-// Version 2 added the 17 sun states. Version 3 appended the dilation sections.
-// Version 4 dropped the tenth float4 of both response tables: the record is 9
-// float4 now, so a version-3 payload is the wrong length and its strides are
-// wrong. Older files cannot restore the runtime data this build requires.
-// Version 5 changed the estimator to eight rotated fibonacci batches. Version
-// 6 changed the gather sampler to the guided mixture, whose RNG stream the
-// ray-debug replay depends on. Version 7 removed the dilation sections. Version
-// 8 APPENDS the per-bin sky-visibility section (option A: the fetch-side sky
-// ambient reads it, so the cache must restore it). The retired SH9
-// sky-visibility field was NEVER serialized, so its removal changes no payload
-// layout and needs no version bump. Version 9 SHRINKS the raw-sky section to
-// the MONOCHROME scalar format (9 floats per record, 36 B, the GoW
-// factorization — the sun section keeps its 144 B float4 records). Older files
-// are the wrong length. Reject older files.
-constexpr uint32_t kProbeCacheVersion = 9;
+constexpr uint32_t kProbeLayoutVersion = 1;
 
-#pragma pack(push, 4)
-struct ProbeCacheHeader
-{
-    uint32_t magic;
-    uint32_t version;
-    uint32_t dimX, dimY, dimZ;
-    uint32_t probeCount;
-    uint32_t finalResponse; // ping-pong index holding the final table
-    float    spacing;
-    float    gridMinX, gridMinY, gridMinZ;
-
-    // ---- Appended for version 2. The header is read as sizeof(header), so a
-    // longer header is self-consistent: the payload starts after it either way.
-    //
-    // The 17 state directions follow from ONE number, acos of the authored sun's
-    // vertical component, so a cache baked at another latitude holds a valid
-    // table of the wrong directions. Nothing else in this header detects that.
-    uint32_t sunStates; // BakedGI::kSunStates at write time
-    float    sunUpCos;  // the authored sun's Y component the directions derive from
-};
-#pragma pack(pop)
-
-// 13 fields of 4 bytes, no padding under pack(4).
-static_assert(sizeof(ProbeCacheHeader) == 52, "cache header: fields are 4-byte, no padding expected");
-
-// FNV-1a 64 over a byte range. Used ONLY for the sun-table round-trip check: two
-// runs of the app print one hash each, and equal hashes prove that the file
-// carries the table the bake wrote. It is a test hook, not a data check — the
-// loader still validates the header.
-//
-// The constants are the FNV-1a 64 offset basis and prime. The codebase had no
-// hash helper before this one.
-uint64_t Fnv1a64(const uint8_t* data, size_t bytes)
-{
-    uint64_t h = 14695981039346656037ull;
-    for (size_t i = 0; i < bytes; ++i)
-    {
-        h ^= (uint64_t)data[i];
-        h *= 1099511628211ull;
-    }
-    return h;
-}
-
-// One line, printed on BOTH cache paths, so the round-trip is provable without
-// RenderDoc: run once with an empty Probes/ folder and once with the file in
-// place, then compare the two hashes.
-void LogSunTableHash(const uint8_t* sunBytes, uint64_t probeCount, const char* source)
-{
-    const uint64_t bytes = probeCount * BakedGI::kSunStates * BakedGI::kResponseFloat4s * 16ull;
-    std::cout << "[BakedGI] sun table " << source << ": " << BakedGI::kSunStates
-              << " states, " << (BakedGI::kSunStates * BakedGI::kResponseFloat4s * 16ull)
-              << " B for each probe, " << bytes << " B total, FNV1a64 "
-              << std::hex << Fnv1a64(sunBytes, (size_t)bytes) << std::dec << std::endl;
-}
-
-std::filesystem::path ProbeCachePath(const std::string& scenePath, float spacing)
+std::filesystem::path ProbeLayoutPath(const std::string& modelPath, float spacing)
 {
     const std::filesystem::path dir = GraphicsHelper::GetCacheDir(L"Probes");
-    if (dir.empty())
+    if (dir.empty() || modelPath.empty())
         return {};
     char sp[32];
     snprintf(sp, sizeof(sp), "%.2f", static_cast<double>(spacing));
-    return dir / (std::filesystem::path(scenePath).stem().string() + "_s" + sp + ".probebin");
+    return dir / (std::filesystem::path(modelPath).stem().string() + "_s" + sp + ".probes.json");
+}
+
+bool JsonTokenEquals(const std::string& json, const jsmntok_t& tok, const char* s)
+{
+    if (tok.type != JSMN_STRING)
+        return false;
+    const int len = tok.end - tok.start;
+    return (int)strlen(s) == len && json.compare((size_t)tok.start, (size_t)len, s) == 0;
+}
+
+std::string JsonTokenString(const std::string& json, const jsmntok_t& tok)
+{
+    if (tok.type != JSMN_STRING && tok.type != JSMN_PRIMITIVE)
+        return {};
+    return json.substr((size_t)tok.start, (size_t)(tok.end - tok.start));
+}
+
+int JsonSkipToken(const std::vector<jsmntok_t>& tokens, int i)
+{
+    const int end = tokens[i].end;
+    const int type = tokens[i].type;
+    ++i;
+    if (type == JSMN_OBJECT || type == JSMN_ARRAY)
+    {
+        while (i < (int)tokens.size() && tokens[i].start < end)
+            ++i;
+    }
+    return i;
+}
+
+bool JsonParseFloat(const std::string& json, const jsmntok_t& tok, float& out)
+{
+    const std::string text = JsonTokenString(json, tok);
+    if (text.empty())
+        return false;
+    char* end = nullptr;
+    const float value = std::strtof(text.c_str(), &end);
+    if (end == text.c_str() || !std::isfinite(value))
+        return false;
+    out = value;
+    return true;
+}
+
+bool JsonParseUint(const std::string& json, const jsmntok_t& tok, uint32_t& out)
+{
+    const std::string text = JsonTokenString(json, tok);
+    if (text.empty())
+        return false;
+    char* end = nullptr;
+    const unsigned long value = std::strtoul(text.c_str(), &end, 10);
+    if (end == text.c_str())
+        return false;
+    out = (uint32_t)value;
+    return true;
+}
+
+bool JsonParseFloat3(const std::string& json, const std::vector<jsmntok_t>& tokens, int arrayIndex,
+                     DirectX::XMFLOAT3& out)
+{
+    if (arrayIndex < 0 || arrayIndex >= (int)tokens.size() || tokens[arrayIndex].type != JSMN_ARRAY
+        || tokens[arrayIndex].size != 3)
+        return false;
+    int i = arrayIndex + 1;
+    float xyz[3] = {};
+    for (int c = 0; c < 3; ++c)
+    {
+        if (i >= (int)tokens.size() || !JsonParseFloat(json, tokens[i], xyz[c]))
+            return false;
+        i = JsonSkipToken(tokens, i);
+    }
+    out = { xyz[0], xyz[1], xyz[2] };
+    return true;
+}
+
+bool JsonParseUint3(const std::string& json, const std::vector<jsmntok_t>& tokens, int arrayIndex,
+                    uint32_t out[3])
+{
+    if (arrayIndex < 0 || arrayIndex >= (int)tokens.size() || tokens[arrayIndex].type != JSMN_ARRAY
+        || tokens[arrayIndex].size != 3)
+        return false;
+    int i = arrayIndex + 1;
+    for (int c = 0; c < 3; ++c)
+    {
+        if (i >= (int)tokens.size() || !JsonParseUint(json, tokens[i], out[c]))
+            return false;
+        i = JsonSkipToken(tokens, i);
+    }
+    return true;
+}
+
+std::string JsonEscape(const std::string& s)
+{
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s)
+    {
+        switch (c)
+        {
+        case '\"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            out += (char)c;
+            break;
+        }
+    }
+    return out;
 }
 
 } // namespace
@@ -461,6 +507,21 @@ void BakedGI::CreatePipelines(ID3D12Device* device, ID3D12RootSignature* rootSig
         }
     }
 
+    // --- Placement nearby probe-index labels (compute, debug text producer) ---
+    {
+        std::cout << "[BakedGI] compiling probe-index label shader..." << std::endl;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+        computeDesc.pRootSignature = rootSignature;
+        auto cs = GraphicsHelper::CompileShader("Shaders/BakedGI_ProbeIndexLabels.hlsl",
+                                                "ProbeIndexLabelsCS", "cs_6_6");
+        std::cout << "[BakedGI] probe-index label shader: " << (cs.empty() ? "FAILED" : "ok") << std::endl;
+        if (!cs.empty())
+        {
+            computeDesc.CS = { cs.data(), cs.size() };
+            device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&m_ProbeIndexLabelPSO));
+        }
+    }
+
 }
 
 bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
@@ -471,17 +532,11 @@ bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdLis
                          D3D12_GPU_VIRTUAL_ADDRESS drawNodesAddress,
                          D3D12_GPU_VIRTUAL_ADDRESS indicesAddress,
                          D3D12_GPU_VIRTUAL_ADDRESS verticesAddress,
-                         float spacing, bool preserveOffsets)
+                         float spacing, ProbeOffsetBakeMode offsetMode)
 {
     if (!device || !cmdList || !rootSignature || !model || !m_BakePSO)
         return false;
 
-    // The caller synced the GPU — release the previous bake's cache staging
-    // now (the upload buffer must only die between executions, never while a
-    // recorded list still references it).
-    m_CacheUpload.Reset();
-    m_CacheReadback.Reset();
-    m_LoadedFromCache = false;
     // The sun table belongs to the previous bake's sun and grid. Clear the flag
     // first, so an early return cannot leave a stale sun table readable.
     m_SunResponseValid = false;
@@ -532,22 +587,16 @@ bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdLis
     m_GridMin = mn;
     m_Valid = false; // set at the end; the buffers below are the source of truth
 
-    const bool sameOffsetGrid = preserveOffsets && prevOffsets
+    const bool sameOffsetGrid = prevOffsets
         && m_DimX == prevDimX && m_DimY == prevDimY && m_DimZ == prevDimZ
         && m_ProbeCount == prevCount
         && std::fabs(m_Spacing - prevSpacing) <= 1e-6f
         && std::fabs(m_GridMin.x - prevMin.x) <= 1e-4f
         && std::fabs(m_GridMin.y - prevMin.y) <= 1e-4f
         && std::fabs(m_GridMin.z - prevMin.z) <= 1e-4f;
-    if (!sameOffsetGrid)
+    if (offsetMode != ProbeOffsetBakeMode::PreserveInMemory || !sameOffsetGrid)
         m_ProbeOffsetsCPU.assign(m_ProbeCount, DirectX::XMFLOAT4{ 0.0f, 0.0f, 0.0f, 0.0f });
     m_ProbeOffsetsDirty = true;
-
-    // The grid identity is (re)established. Bumped here rather than on the
-    // success path so the cache-load early return below is covered too: both
-    // paths end up with this grid. A bump on a bake that later fails only costs
-    // the UI one rebuild.
-    ++m_GridRevision;
 
     if (m_Spacing != spacing)
         std::cout << "[BakedGI] Spacing auto-grew " << spacing << "m -> " << m_Spacing
@@ -563,18 +612,10 @@ bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdLis
               << " + " << kSunStates << " sun hour-state passes)"
               << " — world " << (mx.x - mn.x) << "x" << (mx.y - mn.y) << "x" << (mx.z - mn.z) << "m" << std::endl;
 
-    // --- Probes/ disk cache: on a hit (file exists + grid header matches),
-    // restore the outputs with plain buffer copies and skip the dispatches
-    // entirely. Gated off right now (BakedGI::kProbeCacheEnabled) so the bake
-    // always runs; the load path itself is unchanged. ---
-    if constexpr (kProbeCacheEnabled)
-    {
-        if (TryLoadCache(device, cmdList, model->GetSourcePath()))
-            return true;
-    }
-
     if (!CreateProbeBuffers())
         return false;
+    if (offsetMode == ProbeOffsetBakeMode::LoadFromDisk)
+        LoadProbeLayout(model->GetSourcePath());
     RecordProbeOffsetUpload(cmdList);
     // The per-bin sky-visibility payload, reported once for each bake. 64 B for
     // each probe: the fetch-side sky ambient reads it through the cage weights.
@@ -2033,102 +2074,6 @@ BakedGI::SunHourBlend BakedGI::SunBlendForHour(float hour)
     return b;
 }
 
-uint32_t BakedGI::FindNearestValidProbes(const DirectX::XMFLOAT3& point, uint32_t k,
-                                         std::vector<NearestProbe>& out) const
-{
-    out.clear();
-    if (k == 0u || !m_Valid || m_ProbeCount == 0u || m_DimX == 0u || m_DimY == 0u)
-        return 0u;
-    // The meta readback is the validity source. Without it (the bake has not
-    // run) there is no verified probe to report, and an unverified probe must
-    // not be offered as valid.
-    if (!m_MetaReadback)
-        return 0u;
-
-    // The grid is regular, so the cell of a probe index is a pure function of
-    // the index. ONE definition, used by both the scan and the output pass, so
-    // the two cannot disagree about which cell a row describes.
-    const uint32_t layerSize = m_DimX * m_DimY; // probes in one z slice
-    const auto cellOf = [this, layerSize](uint32_t p, uint32_t& cx, uint32_t& cy, uint32_t& cz)
-    {
-        cx = p % m_DimX;
-        cy = (p / m_DimX) % m_DimY;
-        cz = p / layerSize;
-    };
-
-    uint32_t* meta = nullptr;
-    if (FAILED(m_MetaReadback->Map(0, nullptr, reinterpret_cast<void**>(&meta))))
-        return 0u;
-
-    // Keep the k smallest distances WITHOUT sorting the grid. A bounded max-heap
-    // keyed on SQUARED distance: the front is the farthest survivor, so a closer
-    // probe replaces it. k is a UI count (a handful); the grid is up to 128K.
-    // Comparing d2 avoids a sqrt on every probe — the sqrt happens once per
-    // surviving row, in the output pass below.
-    std::vector<std::pair<float, uint32_t>> heap; // (distance^2, probe index)
-    heap.reserve(k + 1u);
-
-    for (uint32_t p = 0; p < m_ProbeCount; ++p)
-    {
-        if ((meta[p] & 0x1u) == 0u) // BAKED_GI_META_VALID
-            continue;
-
-        uint32_t cx = 0, cy = 0, cz = 0;
-        cellOf(p, cx, cy, cz);
-        float px = m_GridMin.x + (float)cx * m_Spacing;
-        float py = m_GridMin.y + (float)cy * m_Spacing;
-        float pz = m_GridMin.z + (float)cz * m_Spacing;
-        if (p < m_ProbeOffsetsCPU.size())
-        {
-            px += m_ProbeOffsetsCPU[p].x;
-            py += m_ProbeOffsetsCPU[p].y;
-            pz += m_ProbeOffsetsCPU[p].z;
-        }
-        const float dx = px - point.x;
-        const float dy = py - point.y;
-        const float dz = pz - point.z;
-        const float d2 = dx * dx + dy * dy + dz * dz;
-
-        if (heap.size() < k)
-        {
-            heap.emplace_back(d2, p);
-            std::push_heap(heap.begin(), heap.end());
-        }
-        else if (d2 < heap.front().first)
-        {
-            std::pop_heap(heap.begin(), heap.end()); // farthest lands at the back
-            heap.back() = { d2, p };
-            std::push_heap(heap.begin(), heap.end());
-        }
-    }
-
-    m_MetaReadback->Unmap(0, nullptr);
-
-    // Heap order is not distance order. sort_heap turns the max-heap into an
-    // ascending run, which is the order the list prints.
-    std::sort_heap(heap.begin(), heap.end());
-
-    out.reserve(heap.size());
-    for (const std::pair<float, uint32_t>& e : heap)
-    {
-        NearestProbe np;
-        np.index  = e.second;
-        cellOf(np.index, np.cellX, np.cellY, np.cellZ);
-        np.center = { m_GridMin.x + (float)np.cellX * m_Spacing,
-                      m_GridMin.y + (float)np.cellY * m_Spacing,
-                      m_GridMin.z + (float)np.cellZ * m_Spacing };
-        if (np.index < m_ProbeOffsetsCPU.size())
-        {
-            np.center.x += m_ProbeOffsetsCPU[np.index].x;
-            np.center.y += m_ProbeOffsetsCPU[np.index].y;
-            np.center.z += m_ProbeOffsetsCPU[np.index].z;
-        }
-        np.distance = std::sqrt(e.first);
-        out.push_back(np);
-    }
-    return (uint32_t)out.size();
-}
-
 bool BakedGI::HasSunResponseFor(float hour) const
 {
     if (!m_SunResponseValid)
@@ -2202,13 +2147,19 @@ bool BakedGI::CreateProbeBuffers()
                                 D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, "SB_BakedGIActiveProbes") ||
         !CreateBuffer(m_ActiveProbeUpload, (UINT64)kMaxActiveProbes * sizeof(uint32_t),
                       D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false, false,
-                      "UB_BakedGIActiveProbes"))
+                      "UB_BakedGIActiveProbes") ||
+        !CreateStructuredBuffer(m_ProbeIndexLabels, sizeof(uint32_t), kMaxProbeIndexLabels,
+                                D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, "SB_BakedGIProbeIndexLabels") ||
+        !CreateBuffer(m_ProbeIndexLabelUpload, (UINT64)kMaxProbeIndexLabels * sizeof(uint32_t),
+                      D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false, false,
+                      "UB_BakedGIProbeIndexLabels"))
     {
         std::cerr << "[BakedGI] Failed to create probe buffers" << std::endl;
         return false;
     }
     m_ProbeOffsetsDirty = true;
     m_ActiveProbesDirty = true;
+    m_ProbeIndexLabelsDirty = true;
     return true;
 }
 
@@ -2248,7 +2199,245 @@ bool BakedGI::SetProbeOffset(uint32_t probe, const DirectX::XMFLOAT3& requested,
     {
         dst = { stored.x, stored.y, stored.z, 0.0f };
         m_ProbeOffsetsDirty = true;
+        m_ProbeOffsetsUnsaved = true;
     }
+    return true;
+}
+
+uint32_t BakedGI::CountNonZeroProbeOffsets() const
+{
+    uint32_t count = 0;
+    for (const DirectX::XMFLOAT4& o : m_ProbeOffsetsCPU)
+    {
+        if (o.x != 0.0f || o.y != 0.0f || o.z != 0.0f)
+            ++count;
+    }
+    return count;
+}
+
+bool BakedGI::LoadProbeLayout(const std::string& modelPath)
+{
+    const std::filesystem::path path = ProbeLayoutPath(modelPath, m_Spacing);
+    if (path.empty())
+        return false;
+
+    std::ifstream in(path);
+    if (!in.is_open())
+    {
+        std::cout << "[BakedGI] No probe offset file: " << path.string() << std::endl;
+        return false;
+    }
+
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string json = ss.str();
+
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    const int needed = jsmn_parse(&parser, json.c_str(), json.size(), nullptr, 0);
+    if (needed <= 0)
+    {
+        std::cerr << "[BakedGI] Probe offset file is not valid JSON: " << path.string() << std::endl;
+        return false;
+    }
+
+    std::vector<jsmntok_t> tokens((size_t)needed);
+    jsmn_init(&parser);
+    const int count = jsmn_parse(&parser, json.c_str(), json.size(), tokens.data(), (unsigned)tokens.size());
+    if (count <= 0 || tokens[0].type != JSMN_OBJECT)
+    {
+        std::cerr << "[BakedGI] Probe offset file must be a JSON object: " << path.string() << std::endl;
+        return false;
+    }
+
+    uint32_t formatVersion = 0;
+    bool haveGrid = false;
+    float spacing = 0.0f;
+    uint32_t dim[3] = {};
+    DirectX::XMFLOAT3 gridMin = {};
+    uint32_t probeCount = 0;
+    int offsetsIndex = -1;
+
+    int i = 1;
+    while (i < count)
+    {
+        if (tokens[i].type != JSMN_STRING || i + 1 >= count)
+        {
+            std::cerr << "[BakedGI] Probe offset file is malformed: " << path.string() << std::endl;
+            return false;
+        }
+        const jsmntok_t& key = tokens[i];
+        const int valueIndex = i + 1;
+        if (JsonTokenEquals(json, key, "format_version"))
+        {
+            if (!JsonParseUint(json, tokens[valueIndex], formatVersion))
+                return false;
+        }
+        else if (JsonTokenEquals(json, key, "grid") && tokens[valueIndex].type == JSMN_OBJECT)
+        {
+            haveGrid = true;
+            int g = valueIndex + 1;
+            const int gridEnd = tokens[valueIndex].end;
+            while (g < count && tokens[g].start < gridEnd)
+            {
+                if (tokens[g].type != JSMN_STRING || g + 1 >= count)
+                    return false;
+                const jsmntok_t& gkey = tokens[g];
+                const int gval = g + 1;
+                if (JsonTokenEquals(json, gkey, "spacing"))
+                    JsonParseFloat(json, tokens[gval], spacing);
+                else if (JsonTokenEquals(json, gkey, "dim"))
+                    JsonParseUint3(json, tokens, gval, dim);
+                else if (JsonTokenEquals(json, gkey, "grid_min"))
+                    JsonParseFloat3(json, tokens, gval, gridMin);
+                else if (JsonTokenEquals(json, gkey, "probe_count"))
+                    JsonParseUint(json, tokens[gval], probeCount);
+                g = JsonSkipToken(tokens, gval);
+            }
+        }
+        else if (JsonTokenEquals(json, key, "offsets") && tokens[valueIndex].type == JSMN_ARRAY)
+        {
+            offsetsIndex = valueIndex;
+        }
+        i = JsonSkipToken(tokens, valueIndex);
+    }
+
+    if (formatVersion != kProbeLayoutVersion || !haveGrid)
+    {
+        std::cerr << "[BakedGI] Probe offset file REJECTED: unsupported format in "
+                  << path.string() << std::endl;
+        return false;
+    }
+    if (dim[0] != m_DimX || dim[1] != m_DimY || dim[2] != m_DimZ ||
+        probeCount != m_ProbeCount ||
+        std::fabs(spacing - m_Spacing) > 1e-6f ||
+        std::fabs(gridMin.x - m_GridMin.x) > 1e-4f ||
+        std::fabs(gridMin.y - m_GridMin.y) > 1e-4f ||
+        std::fabs(gridMin.z - m_GridMin.z) > 1e-4f)
+    {
+        std::cerr << "[BakedGI] Probe offset file REJECTED: grid mismatch in "
+                  << path.string() << std::endl;
+        return false;
+    }
+
+    m_ProbeOffsetsCPU.assign(m_ProbeCount, DirectX::XMFLOAT4{ 0.0f, 0.0f, 0.0f, 0.0f });
+    m_ProbeOffsetsDirty = true;
+
+    uint32_t applied = 0;
+    if (offsetsIndex >= 0)
+    {
+        int entry = offsetsIndex + 1;
+        const int offsetsEnd = tokens[offsetsIndex].end;
+        while (entry < count && tokens[entry].start < offsetsEnd)
+        {
+            if (tokens[entry].type != JSMN_OBJECT)
+            {
+                entry = JsonSkipToken(tokens, entry);
+                continue;
+            }
+            uint32_t probeIndex = 0xFFFFFFFFu;
+            DirectX::XMFLOAT3 offset = {};
+            bool haveIndex = false;
+            bool haveOffset = false;
+            int f = entry + 1;
+            const int entryEnd = tokens[entry].end;
+            while (f < count && tokens[f].start < entryEnd)
+            {
+                if (tokens[f].type != JSMN_STRING || f + 1 >= count)
+                    break;
+                const jsmntok_t& ekey = tokens[f];
+                const int eval = f + 1;
+                if (JsonTokenEquals(json, ekey, "probe_index"))
+                    haveIndex = JsonParseUint(json, tokens[eval], probeIndex);
+                else if (JsonTokenEquals(json, ekey, "offset"))
+                    haveOffset = JsonParseFloat3(json, tokens, eval, offset);
+                f = JsonSkipToken(tokens, eval);
+            }
+            if (haveIndex && haveOffset && probeIndex < m_ProbeCount)
+            {
+                if (SetProbeOffset(probeIndex, offset))
+                    ++applied;
+            }
+            else
+            {
+                std::cerr << "[BakedGI] Probe offset entry skipped in " << path.string() << std::endl;
+            }
+            entry = JsonSkipToken(tokens, entry);
+        }
+    }
+
+    m_ProbeOffsetsUnsaved = false;
+    std::cout << "[BakedGI] Loaded " << applied << " probe offsets from "
+              << path.string() << std::endl;
+    return true;
+}
+
+bool BakedGI::SaveProbeLayout(const std::string& modelPath)
+{
+    if (m_ProbeCount == 0 || m_ProbeOffsetsCPU.size() != m_ProbeCount)
+        return false;
+
+    const std::filesystem::path path = ProbeLayoutPath(modelPath, m_Spacing);
+    if (path.empty())
+        return false;
+
+    std::ostringstream out;
+    out << "{\n";
+    out << "  \"format_version\": " << kProbeLayoutVersion << ",\n";
+    out << "  \"model\": \"" << JsonEscape(modelPath) << "\",\n";
+    out << "  \"grid\": {\n";
+    out << "    \"spacing\": " << m_Spacing << ",\n";
+    out << "    \"dim\": [" << m_DimX << ", " << m_DimY << ", " << m_DimZ << "],\n";
+    out << "    \"grid_min\": [" << m_GridMin.x << ", " << m_GridMin.y << ", " << m_GridMin.z << "],\n";
+    out << "    \"probe_count\": " << m_ProbeCount << ",\n";
+    out << "    \"offset_limit_ratio\": " << kProbeOffsetLimit << "\n";
+    out << "  },\n";
+    out << "  \"offsets\": [";
+
+    bool first = true;
+    for (uint32_t p = 0; p < m_ProbeCount; ++p)
+    {
+        const DirectX::XMFLOAT4& o = m_ProbeOffsetsCPU[p];
+        if (o.x == 0.0f && o.y == 0.0f && o.z == 0.0f)
+            continue;
+        out << (first ? "\n" : ",\n");
+        first = false;
+        out << "    { \"probe_index\": " << p
+            << ", \"offset\": [" << o.x << ", " << o.y << ", " << o.z << "] }";
+    }
+    if (!first)
+        out << "\n  ";
+    out << "]\n}\n";
+
+    const std::filesystem::path tmp = path.string() + ".tmp";
+    {
+        std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
+        if (!file.is_open())
+        {
+            std::cerr << "[BakedGI] Failed to write probe offsets: " << tmp.string() << std::endl;
+            return false;
+        }
+        file << out.str();
+        if (!file)
+        {
+            std::cerr << "[BakedGI] Failed to write probe offsets: " << tmp.string() << std::endl;
+            return false;
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::filesystem::rename(tmp, path, ec);
+    if (ec)
+    {
+        std::cerr << "[BakedGI] Failed to replace probe offsets: " << path.string()
+                  << " (" << ec.message() << ")" << std::endl;
+        return false;
+    }
+
+    m_ProbeOffsetsUnsaved = false;
+    std::cout << "[BakedGI] Saved " << CountNonZeroProbeOffsets()
+              << " probe offsets to " << path.string() << std::endl;
     return true;
 }
 
@@ -2409,6 +2598,148 @@ void BakedGI::RecordActiveProbeUpload(ID3D12GraphicsCommandList* cmdList)
     m_ActiveProbesDirty = false;
 }
 
+void BakedGI::ClearProbeIndexLabels()
+{
+    if (m_ProbeIndexLabelsCPU.empty())
+        return;
+    m_ProbeIndexLabelsCPU.clear();
+    m_ProbeIndexLabelsDirty = true;
+}
+
+uint32_t BakedGI::CollectProbeIndexLabels(const DirectX::XMFLOAT3& center, float radius)
+{
+    std::vector<uint32_t> next;
+    const bool finite = std::isfinite(center.x) && std::isfinite(center.y) &&
+                        std::isfinite(center.z) && std::isfinite(radius);
+    if (finite && radius > 0.0f && m_ProbeCount != 0u && m_Spacing > 0.0f &&
+        m_DimX != 0u && m_DimY != 0u && m_DimZ != 0u)
+    {
+        const float pad = m_Spacing;
+        const int x0 = std::max(0, (int)std::floor((center.x - radius - pad - m_GridMin.x) / m_Spacing));
+        const int y0 = std::max(0, (int)std::floor((center.y - radius - pad - m_GridMin.y) / m_Spacing));
+        const int z0 = std::max(0, (int)std::floor((center.z - radius - pad - m_GridMin.z) / m_Spacing));
+        const int x1 = std::min((int)m_DimX - 1, (int)std::ceil((center.x + radius + pad - m_GridMin.x) / m_Spacing));
+        const int y1 = std::min((int)m_DimY - 1, (int)std::ceil((center.y + radius + pad - m_GridMin.y) / m_Spacing));
+        const int z1 = std::min((int)m_DimZ - 1, (int)std::ceil((center.z + radius + pad - m_GridMin.z) / m_Spacing));
+
+        std::vector<std::pair<float, uint32_t>> hits;
+        const float r2 = radius * radius;
+        for (int z = z0; z <= z1; ++z)
+        {
+            for (int y = y0; y <= y1; ++y)
+            {
+                for (int x = x0; x <= x1; ++x)
+                {
+                    const uint32_t probe = ((uint32_t)z * m_DimY + (uint32_t)y) * m_DimX + (uint32_t)x;
+                    if (probe >= m_ProbeCount)
+                        continue;
+                    DirectX::XMFLOAT3 pos = {
+                        m_GridMin.x + (float)x * m_Spacing,
+                        m_GridMin.y + (float)y * m_Spacing,
+                        m_GridMin.z + (float)z * m_Spacing };
+                    if (probe < m_ProbeOffsetsCPU.size())
+                    {
+                        pos.x += m_ProbeOffsetsCPU[probe].x;
+                        pos.y += m_ProbeOffsetsCPU[probe].y;
+                        pos.z += m_ProbeOffsetsCPU[probe].z;
+                    }
+                    const float dx = pos.x - center.x;
+                    const float dy = pos.y - center.y;
+                    const float dz = pos.z - center.z;
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 > r2)
+                        continue;
+                    hits.emplace_back(d2, probe);
+                }
+            }
+        }
+
+        if (hits.size() > kMaxProbeIndexLabels)
+        {
+            std::nth_element(hits.begin(), hits.begin() + kMaxProbeIndexLabels, hits.end());
+            hits.resize(kMaxProbeIndexLabels);
+        }
+        next.reserve(hits.size());
+        for (const std::pair<float, uint32_t>& h : hits)
+            next.push_back(h.second);
+        std::sort(next.begin(), next.end());
+    }
+
+    if (next != m_ProbeIndexLabelsCPU)
+    {
+        m_ProbeIndexLabelsCPU = std::move(next);
+        m_ProbeIndexLabelsDirty = true;
+    }
+    return (uint32_t)m_ProbeIndexLabelsCPU.size();
+}
+
+uint32_t BakedGI::GetProbeIndexLabelSRVIndex() const
+{
+    if (!m_ProbeIndexLabels.resource || m_ProbeIndexLabels.srvIndex < 0)
+        return kProbeIndexLabelNoSRV;
+    return (uint32_t)m_ProbeIndexLabels.srvIndex;
+}
+
+void BakedGI::RecordProbeIndexLabelUpload(ID3D12GraphicsCommandList* cmdList)
+{
+    if (!cmdList || !m_ProbeIndexLabelsDirty || !m_ProbeIndexLabels.resource || !m_ProbeIndexLabelUpload.cpuPtr)
+        return;
+    const uint32_t n = (uint32_t)m_ProbeIndexLabelsCPU.size();
+    if (n == 0u || n > kMaxProbeIndexLabels)
+    {
+        m_ProbeIndexLabelsDirty = false;
+        return;
+    }
+    const UINT64 bytes = (UINT64)n * sizeof(uint32_t);
+    memcpy(m_ProbeIndexLabelUpload.cpuPtr, m_ProbeIndexLabelsCPU.data(), (size_t)bytes);
+    m_ProbeIndexLabels.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
+    cmdList->CopyBufferRegion(m_ProbeIndexLabels.resource.Get(), 0,
+                              m_ProbeIndexLabelUpload.resource.Get(), 0, bytes);
+    m_ProbeIndexLabels.Transition(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    m_ProbeIndexLabelsDirty = false;
+}
+
+void BakedGI::RecordProbeIndexLabels(ID3D12GraphicsCommandList* cmdList,
+                                     ID3D12RootSignature* rootSignature,
+                                     D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                     uint32_t dataUAVIdx, uint32_t glyphSRVIdx, float fontSize,
+                                     uint32_t backbufferWidth, uint32_t backbufferHeight)
+{
+    const uint32_t n = (uint32_t)m_ProbeIndexLabelsCPU.size();
+    if (!cmdList || !rootSignature || !m_ProbeIndexLabelPSO || !m_Valid ||
+        n == 0u || n > kMaxProbeIndexLabels ||
+        !m_ProbeIndexLabels.resource || !m_Meta.resource)
+        return;
+
+    m_Meta.Transition(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (m_ProbeOffsets.resource)
+        m_ProbeOffsets.Transition(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    m_ProbeIndexLabels.Transition(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    BakedGIProbeIndexLabelParams params = {};
+    params.DataUAVIdx        = dataUAVIdx;
+    params.GlyphSRVIdx       = glyphSRVIdx;
+    params.FontSize          = fontSize;
+    params.BackbufferWidth   = (float)backbufferWidth;
+    params.BackbufferHeight  = (float)backbufferHeight;
+    params.LabelCount        = n;
+    params.MetaSRVIdx        = (uint32_t)m_Meta.srvIndex;
+    params.ProbeIndexSRVIdx  = GetProbeIndexLabelSRVIndex();
+
+    cmdList->SetComputeRootSignature(rootSignature);
+    cmdList->SetDescriptorHeaps(1, GraphicsHelper::GetSRVHeapAddress());
+    cmdList->SetComputeRootConstantBufferView(0, frameCBAddress);
+    cmdList->SetComputeRoot32BitConstants(12, sizeof(BakedGIProbeIndexLabelParams) / 4, &params, 0);
+    cmdList->SetPipelineState(m_ProbeIndexLabelPSO.Get());
+    cmdList->Dispatch((n + 63u) / 64u, 1, 1);
+
+    // Partial rebake writes meta as a UAV and does not transition first.
+    // Leave the buffer in the post-bake UAV state.
+    m_Meta.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+}
+
 // Debug-only capture, created on the dispatch path only: the term snapshots and
 // the folded per-probe response balls that the "Efb Contribution" view reads.
 //
@@ -2496,305 +2827,6 @@ void BakedGI::TransitionEfbBallsForRead(ID3D12GraphicsCommandList* cmdList)
     m_Response[m_FinalResponse].Transition(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 }
 
-bool BakedGI::TryLoadCache(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
-                           const std::string& scenePath)
-{
-    namespace fs = std::filesystem;
-    if (scenePath.empty())
-        return false;
-
-    const fs::path cachePath = ProbeCachePath(scenePath, m_Spacing);
-
-    // Hit = the file exists + the header validates against the grid this
-    // run computed (the map stem + spacing are already in the path). No
-    // mtime freshness during development — delete the cache or bump the
-    // version after editing the bake.
-
-    // Read + validate the header against the grid RecordBake just computed.
-    std::ifstream in(cachePath, std::ios::binary);
-    if (!in.is_open())
-        return false;
-    ProbeCacheHeader h = {};
-    in.read(reinterpret_cast<char*>(&h), sizeof(h));
-    if (!in)
-        return false;
-
-    // The version test comes FIRST and it logs. An older file cannot restore the
-    // data this build needs. A silent rejection would look like
-    // a missing file and cost a session.
-    if (h.magic != kProbeCacheMagic)
-        return false;
-    if (h.version != kProbeCacheVersion)
-    {
-        std::cout << "[BakedGI] Probe cache REJECTED: version " << h.version
-                  << ", this build writes and reads version " << kProbeCacheVersion
-                  << " (raw transport layout). Delete "
-                  << cachePath.string() << " and bake again." << std::endl;
-        return false;
-    }
-    if (h.dimX != m_DimX || h.dimY != m_DimY || h.dimZ != m_DimZ ||
-        h.probeCount != m_ProbeCount || h.finalResponse > 1 ||
-        std::fabs(h.spacing - m_Spacing) > 1e-6f ||
-        std::fabs(h.gridMinX - m_GridMin.x) > 1e-4f ||
-        std::fabs(h.gridMinY - m_GridMin.y) > 1e-4f ||
-        std::fabs(h.gridMinZ - m_GridMin.z) > 1e-4f)
-    {
-        return false;
-    }
-    // The 17 state directions are one function of the authored sun's vertical
-    // component. A file baked with another value holds a well-formed table of the
-    // WRONG directions, and nothing else in the header can see that.
-    if (h.sunStates != kSunStates || std::fabs(h.sunUpCos - (float)kEquinoxSunY) > 1e-6f)
-    {
-        std::cout << "[BakedGI] Probe cache REJECTED: it holds " << h.sunStates
-                  << " sun states derived from sunUpCos " << h.sunUpCos << ", this build needs "
-                  << kSunStates << " from " << (float)kEquinoxSunY << ". Delete "
-                  << cachePath.string() << " and bake again." << std::endl;
-        return false;
-    }
-
-    // Payload order: raw response | meta | vis | raw sun | sky-vis bins. No
-    // scratch table is serialized.
-    const uint64_t responseBytes = (uint64_t)m_ProbeCount * kDirections * kResponseFloats * 4;
-    const uint64_t metaBytes     = (uint64_t)m_ProbeCount * sizeof(uint32_t);
-    const uint64_t visBytes      = (uint64_t)m_ProbeCount * kVisStride * sizeof(float) * 2;
-    const uint64_t sunBytes      = (uint64_t)m_ProbeCount * kSunStates * kResponseFloat4s * 16;
-    const uint64_t sunOffset     = responseBytes + metaBytes + visBytes;
-    const uint64_t binsBytes    = (uint64_t)m_ProbeCount * kSkyVisBinsPerProbe * sizeof(float);
-    const uint64_t binsOffset   = sunOffset + sunBytes;
-    const uint64_t total = binsOffset + binsBytes;
-
-    std::vector<char> blob(static_cast<size_t>(total));
-    in.read(blob.data(), static_cast<std::streamsize>(total));
-    if (in.fail() || in.gcount() != static_cast<std::streamsize>(total))
-    {
-        std::cerr << "[BakedGI] Probe cache truncated: " << cachePath.string()
-                  << " (needed " << total << " B of payload, read " << in.gcount() << " B)"
-                  << std::endl;
-        return false;
-    }
-
-    // The sun buffer must exist before the copy targets it. There is no variant
-    // that skips the sun section: the file always carries it and the fold always
-    // needs it.
-    if (!CreateProbeBuffers())
-        return false;
-    m_FinalResponse = h.finalResponse;
-    // The BIN section IS in the file, so the copy below restores its validity.
-
-    // One UPLOAD staging buffer for every section — kept alive as a member until
-    // the next bake (the recorded list outlives this call).
-    D3D12_HEAP_PROPERTIES up = {};
-    up.Type = D3D12_HEAP_TYPE_UPLOAD;
-    const D3D12_RESOURCE_DESC upDesc = CD3DX12_RESOURCE_DESC::Buffer(total);
-    if (FAILED(device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &upDesc,
-                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                               IID_PPV_ARGS(&m_CacheUpload))))
-    {
-        std::cerr << "[BakedGI] Failed to create the cache upload buffer" << std::endl;
-        return false;
-    }
-    GraphicsHelper::SetObjectName(m_CacheUpload.Get(), "UP_BakedGICacheLoad");
-
-    {
-        uint8_t* mapped = nullptr;
-        if (FAILED(m_CacheUpload->Map(0, nullptr, reinterpret_cast<void**>(&mapped))))
-            return false;
-        memcpy(mapped, blob.data(), static_cast<size_t>(total));
-        m_CacheUpload->Unmap(0, nullptr);
-    }
-
-    struct Copy { GPUBuffer* dst; uint64_t offset; uint64_t bytes; };
-    const std::vector<Copy> copies = {
-        { &m_Response[m_FinalResponse], 0,             responseBytes },
-        { &m_Meta,                      responseBytes, metaBytes     },
-        { &m_Visibility,                responseBytes + metaBytes, visBytes },
-        { &m_SunResponse[m_FinalResponse], sunOffset,  sunBytes      },
-    };
-    for (const Copy& c : copies)
-    {
-        c.dst->Transition(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
-        cmdList->CopyBufferRegion(c.dst->resource.Get(), 0, m_CacheUpload.Get(), c.offset, c.bytes);
-        c.dst->Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    }
-
-    // The bins ride their own copy: the fetch reads them from the pixel stage,
-    // so they must NOT end in the loop's UNORDERED_ACCESS. Leave the combined
-    // read state, exactly as the visibility-bake path of a dispatched bake
-    // leaves them.
-    m_SkyVisBins.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
-    cmdList->CopyBufferRegion(m_SkyVisBins.resource.Get(), 0, m_CacheUpload.Get(),
-                              binsOffset, binsBytes);
-    m_SkyVisBins.Transition(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                                          | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    m_SkyVisBinsValid = true;
-
-    // Restore the sun bookkeeping EXACTLY as RecordBake leaves it after a bake.
-    // Without m_SunResponseValid the fold reads an unbacked descriptor, and the
-    // method-change path also treats the resident table as missing and rebakes.
-    m_FinalSunResponse = m_FinalResponse;
-    m_SunResponseValid = (m_SunResponse[0].resource != nullptr);
-
-    RecordProbeOffsetUpload(cmdList);
-    m_LoadedFromCache = true;
-    m_Valid = true;
-    std::cout << "[BakedGI] Probe cache hit: " << m_ProbeCount << " probes ("
-              << m_DimX << "x" << m_DimY << "x" << m_DimZ << " @ " << m_Spacing
-              << "m) — " << cachePath.string() << std::endl;
-    if (m_SunResponseValid)
-        LogSunTableHash(reinterpret_cast<const uint8_t*>(blob.data() + sunOffset),
-                        m_ProbeCount, "loaded from cache");
-    else
-        std::cout << "[BakedGI] sun table NOT loaded: the caller did not ask for the sun term"
-                  << std::endl;
-    return true;
-}
-
-bool BakedGI::RecordCacheReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList)
-{
-    if (!m_Valid || !device || !cmdList)
-        return false;
-
-    // A version-3 file always carries the sun section, and a bake that produced
-    // no sun table cannot fill it. Refuse rather than write a short file: a short
-    // file would fail the truncated-read test on the load side with a message that
-    // blames the disk.
-    if (!m_SunResponseValid || !m_SunResponse[0].resource)
-    {
-        std::cout << "[BakedGI] Probe cache NOT written: this bake produced no sun table, "
-                     "and the version-" << kProbeCacheVersion << " payload requires one"
-                  << std::endl;
-        return false;
-    }
-    // The version-8 payload also requires the bin section: the fetch-side sky
-    // ambient is fetch-critical now, and undefined bytes would load as
-    // visibility fractions.
-    if (!m_SkyVisBinsValid)
-    {
-        std::cout << "[BakedGI] Probe cache NOT written: this bake produced no per-bin "
-                     "sky visibility, and the version-" << kProbeCacheVersion
-                  << " payload requires it" << std::endl;
-        return false;
-    }
-
-    const uint64_t responseBytes = (uint64_t)m_ProbeCount * kDirections * kResponseFloats * 4;
-    const uint64_t metaBytes     = (uint64_t)m_ProbeCount * sizeof(uint32_t);
-    const uint64_t visBytes      = (uint64_t)m_ProbeCount * kVisStride * sizeof(float) * 2;
-    const uint64_t sunBytes      = (uint64_t)m_ProbeCount * kSunStates * kResponseFloat4s * 16;
-    const uint64_t sunOffset     = responseBytes + metaBytes + visBytes;
-    const uint64_t binsBytes    = (uint64_t)m_ProbeCount * kSkyVisBinsPerProbe * sizeof(float);
-    const uint64_t binsOffset   = sunOffset + sunBytes;
-    const uint64_t total = binsOffset + binsBytes;
-
-    D3D12_HEAP_PROPERTIES heapProps = {};
-    heapProps.Type = D3D12_HEAP_TYPE_READBACK;
-    const D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(total);
-    if (FAILED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
-                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                               IID_PPV_ARGS(&m_CacheReadback))))
-    {
-        std::cerr << "[BakedGI] Failed to create the cache readback buffer" << std::endl;
-        return false;
-    }
-    GraphicsHelper::SetObjectName(m_CacheReadback.Get(), "RB_BakedGICache");
-
-    // Raw response | meta | vis | raw sun | sky-vis bins are the whole payload.
-    // TryLoadCache and WriteCacheFile use the same offsets. Keep all three
-    // places in step.
-    struct Copy { GPUBuffer* src; uint64_t dstOffset; uint64_t bytes; };
-    const std::vector<Copy> copies = {
-        { &m_Response[m_FinalResponse],    0,             responseBytes },
-        { &m_Meta,                         responseBytes, metaBytes     },
-        { &m_Visibility,                   responseBytes + metaBytes, visBytes },
-        { &m_SunResponse[m_FinalSunResponse], sunOffset,  sunBytes      },
-    };
-    for (const Copy& c : copies)
-    {
-        c.src->Transition(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        cmdList->CopyBufferRegion(m_CacheReadback.Get(), c.dstOffset, c.src->resource.Get(), 0, c.bytes);
-        c.src->Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    }
-
-    // The bins ride their own copy: their read state differs from the loop's
-    // UNORDERED_ACCESS round-trip target, because the runtime fetch reads them
-    // from the pixel stage. Round-trip to the combined read state instead.
-    m_SkyVisBins.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    cmdList->CopyBufferRegion(m_CacheReadback.Get(), binsOffset,
-                              m_SkyVisBins.resource.Get(), 0, binsBytes);
-    m_SkyVisBins.Transition(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                                          | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    return true;
-}
-
-void BakedGI::WriteCacheFile(const std::string& scenePath)
-{
-    if (!m_CacheReadback || scenePath.empty())
-        return;
-
-    const std::filesystem::path cachePath = ProbeCachePath(scenePath, m_Spacing);
-    if (cachePath.empty())
-        return;
-
-    ProbeCacheHeader h = {};
-    h.magic = kProbeCacheMagic;
-    h.version = kProbeCacheVersion;
-    h.dimX = m_DimX; h.dimY = m_DimY; h.dimZ = m_DimZ;
-    h.probeCount = m_ProbeCount;
-    h.finalResponse = m_FinalResponse;
-    h.spacing = m_Spacing;
-    h.gridMinX = m_GridMin.x; h.gridMinY = m_GridMin.y; h.gridMinZ = m_GridMin.z;
-    // The latitude record. Without it a file baked at another latitude loads as a
-    // well-formed table of the wrong directions, and nothing reports it.
-    h.sunStates = kSunStates;
-    h.sunUpCos  = (float)kEquinoxSunY;
-
-    const uint64_t responseBytes = (uint64_t)m_ProbeCount * kDirections * kResponseFloats * 4;
-    const uint64_t metaBytes     = (uint64_t)m_ProbeCount * sizeof(uint32_t);
-    const uint64_t visBytes      = (uint64_t)m_ProbeCount * kVisStride * sizeof(float) * 2;
-    const uint64_t sunBytes      = (uint64_t)m_ProbeCount * kSunStates * kResponseFloat4s * 16;
-    const uint64_t sunOffset     = responseBytes + metaBytes + visBytes;
-    const uint64_t binsBytes    = (uint64_t)m_ProbeCount * kSkyVisBinsPerProbe * sizeof(float);
-    const uint64_t binsOffset   = sunOffset + sunBytes;
-    const uint64_t total = binsOffset + binsBytes;
-
-    uint8_t* mapped = nullptr;
-    if (FAILED(m_CacheReadback->Map(0, nullptr, reinterpret_cast<void**>(&mapped))))
-    {
-        std::cerr << "[BakedGI] Failed to map the cache readback buffer" << std::endl;
-        return;
-    }
-
-    std::ofstream out(cachePath, std::ios::binary);
-    if (!out.is_open())
-    {
-        std::cerr << "[BakedGI] Failed to open the probe cache for writing: "
-                  << cachePath.string() << std::endl;
-        m_CacheReadback->Unmap(0, nullptr);
-        return;
-    }
-    out.write(reinterpret_cast<const char*>(&h), sizeof(h));
-    out.write(reinterpret_cast<const char*>(mapped + 0),
-              static_cast<std::streamsize>(responseBytes));
-    out.write(reinterpret_cast<const char*>(mapped + responseBytes),
-              static_cast<std::streamsize>(metaBytes));
-    out.write(reinterpret_cast<const char*>(mapped + responseBytes + metaBytes),
-              static_cast<std::streamsize>(visBytes));
-    out.write(reinterpret_cast<const char*>(mapped + sunOffset),
-              static_cast<std::streamsize>(sunBytes));
-    out.write(reinterpret_cast<const char*>(mapped + binsOffset),
-              static_cast<std::streamsize>(binsBytes));
-
-    // The round-trip hook. Hashed from the SAME bytes that were just written, so
-    // a load-side hash that differs proves a transport or ordering fault rather
-    // than a bake difference.
-    LogSunTableHash(mapped + sunOffset, m_ProbeCount, "written to cache");
-
-    m_CacheReadback->Unmap(0, nullptr);
-
-    std::cout << "[BakedGI] Probe cache written: " << cachePath.string()
-              << " (" << (total >> 20) << " MB, " << sunBytes << " B of it sun states)"
-              << std::endl;
-}
 
 void BakedGI::RecordUpdate(ID3D12GraphicsCommandList* cmdList, ID3D12RootSignature* rootSignature,
                            D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
