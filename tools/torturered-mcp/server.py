@@ -19,9 +19,9 @@ mcp = MCPServer("torturered")
 client = EngineClient(HOST, PORT)
 
 
-def _call(cmd: str, params: dict | None = None) -> dict:
+def _call(cmd: str, params: dict | None = None, timeout_ms: int = 5000) -> dict:
     try:
-        return client.call(cmd, params)
+        return client.call(cmd, params, timeout_ms)
     except EngineUnavailable as exc:
         return {"ok": False, "error": {"code": "ENGINE_UNAVAILABLE", "message": str(exc)}}
     except Exception as exc:  # noqa: BLE001 - tool results must stay structured
@@ -153,6 +153,45 @@ def evaluate_gi_probe_offsets(probe_index: int, candidate_offsets: list[list[flo
         "evaluate_gi_probe_offsets",
         {"probe_index": probe_index, "candidate_offsets": candidate_offsets},
     )
+
+
+@mcp.tool()
+def set_gi_probe_offset(probe_index: int, offset: list[float]) -> dict:
+    """Move one GI probe to an absolute lattice offset and rebake that probe.
+
+    offset is [x, y, z] in meters from the lattice point, not a delta from the
+    current position. Offsets longer than 0.45 * spacing are rejected.
+    After this returns, validate with get_gi_probe_geometry and
+    get_gi_receiver_weights. The change stays in memory until save_gi_probe_offsets.
+    """
+    return _call(
+        "set_gi_probe_offset",
+        {"probe_index": probe_index, "offset": offset},
+        timeout_ms=60000,
+    )
+
+
+@mcp.tool()
+def restore_gi_probe_offsets(probe_indices: list[int] | None = None) -> dict:
+    """Restore GI probes to the offsets they had before the first MCP set.
+
+    Omit probe_indices to restore every probe mutated by set_gi_probe_offset
+    since the last bake, load, or save. Each restored probe is rebaked.
+    """
+    params: dict = {}
+    if probe_indices is not None:
+        params["probe_indices"] = probe_indices
+    return _call("restore_gi_probe_offsets", params, timeout_ms=120000)
+
+
+@mcp.tool()
+def save_gi_probe_offsets(confirm: bool) -> dict:
+    """Write the live GI probe offsets to the authored layout file.
+
+    Requires confirm=true. Save only after the user has approved keeping the
+    current offsets. This does not rebake.
+    """
+    return _call("save_gi_probe_offsets", {"confirm": confirm})
 
 
 @mcp.tool()

@@ -714,7 +714,10 @@ bool BakedGI::RecordBake(ID3D12Device* device, ID3D12GraphicsCommandList* cmdLis
         && std::fabs(m_GridMin.y - prevMin.y) <= 1e-4f
         && std::fabs(m_GridMin.z - prevMin.z) <= 1e-4f;
     if (offsetMode != ProbeOffsetBakeMode::PreserveInMemory || !sameOffsetGrid)
+    {
         m_ProbeOffsetsCPU.assign(m_ProbeCount, DirectX::XMFLOAT4{ 0.0f, 0.0f, 0.0f, 0.0f });
+        ClearProbeOffsetRestore();
+    }
     m_ProbeOffsetsDirty = true;
 
     if (m_Spacing != spacing)
@@ -2485,6 +2488,7 @@ bool BakedGI::LoadProbeLayout(const std::string& modelPath)
     }
 
     m_ProbeOffsetsUnsaved = false;
+    ClearProbeOffsetRestore();
     std::cout << "[BakedGI] Loaded " << applied << " probe offsets from "
               << path.string() << std::endl;
     return true;
@@ -2554,9 +2558,51 @@ bool BakedGI::SaveProbeLayout(const std::string& modelPath)
     }
 
     m_ProbeOffsetsUnsaved = false;
+    ClearProbeOffsetRestore();
     std::cout << "[BakedGI] Saved " << CountNonZeroProbeOffsets()
               << " probe offsets to " << path.string() << std::endl;
     return true;
+}
+
+void BakedGI::RememberProbeOffsetForRestore(uint32_t probe)
+{
+    if (probe >= m_ProbeCount || m_ProbeOffsetRestore.find(probe) != m_ProbeOffsetRestore.end())
+        return;
+    m_ProbeOffsetRestore.emplace(probe, GetProbeOffset(probe));
+}
+
+bool BakedGI::GetProbeOffsetRestore(uint32_t probe, DirectX::XMFLOAT3& out) const
+{
+    const auto it = m_ProbeOffsetRestore.find(probe);
+    if (it == m_ProbeOffsetRestore.end())
+        return false;
+    out = it->second;
+    return true;
+}
+
+bool BakedGI::HasProbeOffsetRestore(uint32_t probe) const
+{
+    return m_ProbeOffsetRestore.find(probe) != m_ProbeOffsetRestore.end();
+}
+
+void BakedGI::ForgetProbeOffsetRestore(uint32_t probe)
+{
+    m_ProbeOffsetRestore.erase(probe);
+}
+
+void BakedGI::ClearProbeOffsetRestore()
+{
+    m_ProbeOffsetRestore.clear();
+}
+
+uint32_t BakedGI::CollectProbeOffsetRestores(std::vector<uint32_t>& out) const
+{
+    out.clear();
+    out.reserve(m_ProbeOffsetRestore.size());
+    for (const auto& entry : m_ProbeOffsetRestore)
+        out.push_back(entry.first);
+    std::sort(out.begin(), out.end());
+    return (uint32_t)out.size();
 }
 
 DirectX::XMFLOAT3 BakedGI::GetProbeOffset(uint32_t probe) const

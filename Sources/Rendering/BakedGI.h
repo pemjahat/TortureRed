@@ -2,6 +2,7 @@
 
 #include "Graphics/GraphicsTypes.h"
 
+#include <unordered_map>
 #include <vector>
 
 class Model;
@@ -570,6 +571,16 @@ public:
     // Save writes only non-zero offsets. Neither call bakes.
     bool              LoadProbeLayout(const std::string& modelPath);
     bool              SaveProbeLayout(const std::string& modelPath);
+
+    // MCP restore baseline: the offset a probe had before the first MCP set
+    // since the last bake, load, or save. Remember is a no-op when the probe
+    // already has a baseline. Collect writes sorted probe indices.
+    void              RememberProbeOffsetForRestore(uint32_t probe);
+    bool              GetProbeOffsetRestore(uint32_t probe, DirectX::XMFLOAT3& out) const;
+    bool              HasProbeOffsetRestore(uint32_t probe) const;
+    void              ForgetProbeOffsetRestore(uint32_t probe);
+    void              ClearProbeOffsetRestore();
+    uint32_t          CollectProbeOffsetRestores(std::vector<uint32_t>& out) const;
     uint32_t          GetLitSRVIndex() const { return (uint32_t)m_LitProbes.srvIndex; }
     uint32_t          GetLitSkySRVIndex() const { return (uint32_t)m_LitProbesSky.srvIndex; }
     uint32_t          GetLitSunSRVIndex() const { return (uint32_t)m_LitProbesSun.srvIndex; }
@@ -1133,6 +1144,7 @@ private:
     std::vector<DirectX::XMFLOAT4> m_ProbeOffsetsCPU;
     bool      m_ProbeOffsetsDirty = false;
     bool      m_ProbeOffsetsUnsaved = false;
+    std::unordered_map<uint32_t, DirectX::XMFLOAT3> m_ProbeOffsetRestore;
 
     // Sorted probe indices for the camera region. Capacity is kMaxActiveProbes,
     // created with the probe buffers. The debug view binary-searches it.

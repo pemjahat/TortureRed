@@ -106,6 +106,34 @@ namespace
         out << "}";
     }
 
+    bool ParseProbeIndex(const EngineJson::Request& request, uint32_t probeCount, uint32_t& probeIndex)
+    {
+        double probeNumber = 0.0;
+        if (!EngineJson::FindNumberParam(request.paramsJson, "probe_index", probeNumber) ||
+            !std::isfinite(probeNumber) || probeNumber < 0.0 ||
+            probeNumber != std::floor(probeNumber) ||
+            probeNumber >= (double)probeCount)
+            return false;
+        probeIndex = (uint32_t)probeNumber;
+        return true;
+    }
+
+    void AppendProbeOffsetRow(std::ostringstream& out, const BakedGI::NearbyProbe& probe,
+                              const DirectX::XMFLOAT3& previousOffset)
+    {
+        char row[768];
+        std::snprintf(row, sizeof(row),
+                      "{\"probe_index\":%u,\"previous_offset\":%s,\"applied_offset\":%s,"
+                      "\"world_position\":%s,\"cell\":[%u,%u,%u],\"valid\":%s}",
+                      probe.index,
+                      EngineJson::FloatArray3(previousOffset.x, previousOffset.y, previousOffset.z).c_str(),
+                      EngineJson::FloatArray3(probe.offset.x, probe.offset.y, probe.offset.z).c_str(),
+                      EngineJson::FloatArray3(probe.world.x, probe.world.y, probe.world.z).c_str(),
+                      probe.cellX, probe.cellY, probe.cellZ,
+                      probe.valid ? "true" : "false");
+        out << row;
+    }
+
     EngineResponse Fail(const EngineJson::Request& request, const char* code, const char* message)
     {
         EngineResponse r;
@@ -977,6 +1005,172 @@ EngineResponse HandleEngineCommand(Application& app, const EngineJson::Request& 
         }
         out << "]}";
         return Ok(request, out.str());
+    }
+
+    if (request.cmd == "set_gi_probe_offset")
+    {
+        Renderer& renderer = app.GetRenderer();
+        BakedGI& gi = renderer.GetBakedGI();
+        if (!gi.IsValid())
+            return Fail(request, "NOT_FOUND", "GI probe grid is not baked");
+
+        uint32_t probeIndex = 0;
+        if (!ParseProbeIndex(request, gi.GetProbeCount(), probeIndex))
+            return Fail(request, "INVALID_PARAMS", "probe_index must be an integer in range");
+
+        std::vector<float> rawOffset;
+        if (!EngineJson::FindFloatArrayParam(request.paramsJson, "offset", rawOffset) || rawOffset.size() != 3u)
+            return Fail(request, "INVALID_PARAMS", "offset must be [x, y, z]");
+        if (!std::isfinite(rawOffset[0]) || !std::isfinite(rawOffset[1]) || !std::isfinite(rawOffset[2]))
+            return Fail(request, "INVALID_PARAMS", "offset must contain finite numbers");
+
+        const float offsetLimit = BakedGI::kProbeOffsetLimit * gi.GetSpacing();
+        const float len = std::sqrt(rawOffset[0] * rawOffset[0] + rawOffset[1] * rawOffset[1] +
+                                    rawOffset[2] * rawOffset[2]);
+        if (len > offsetLimit + 1e-5f)
+            return Fail(request, "INVALID_PARAMS", "offset exceeds the 0.45 spacing sphere");
+
+        const DirectX::XMFLOAT3 previous = gi.GetProbeOffset(probeIndex);
+        const DirectX::XMFLOAT3 requested = { rawOffset[0], rawOffset[1], rawOffset[2] };
+        const bool unchanged = previous.x == requested.x && previous.y == requested.y && previous.z == requested.z;
+        const bool hadRestore = gi.HasProbeOffsetRestore(probeIndex);
+        if (!unchanged)
+        {
+            gi.RememberProbeOffsetForRestore(probeIndex);
+            DirectX::XMFLOAT3 applied = {};
+            if (!gi.SetProbeOffset(probeIndex, requested, &applied, nullptr))
+            {
+                if (!hadRestore)
+                    gi.ForgetProbeOffsetRestore(probeIndex);
+                return Fail(request, "ENGINE_ERROR", "failed to store probe offset");
+            }
+            if (!renderer.RebakeSingleGIProbe(&app.GetModel(), probeIndex))
+            {
+                gi.SetProbeOffset(probeIndex, previous, nullptr, nullptr);
+                renderer.RebakeSingleGIProbe(&app.GetModel(), probeIndex);
+                if (!hadRestore)
+                    gi.ForgetProbeOffsetRestore(probeIndex);
+                return Fail(request, "ENGINE_ERROR", "GI probe rebake failed");
+            }
+            app.RequestBakedGIProbeFold(probeIndex);
+        }
+
+        BakedGI::NearbyProbe identity;
+        if (!gi.DescribeProbe(probeIndex, identity))
+            return Fail(request, "ENGINE_ERROR", "failed to describe probe after offset");
+
+        std::ostringstream out;
+        out << "{\"probe_index\":" << probeIndex
+            << ",\"previous_offset\":"
+            << EngineJson::FloatArray3(previous.x, previous.y, previous.z)
+            << ",\"applied_offset\":"
+            << EngineJson::FloatArray3(identity.offset.x, identity.offset.y, identity.offset.z)
+            << ",\"world_position\":"
+            << EngineJson::FloatArray3(identity.world.x, identity.world.y, identity.world.z)
+            << ",\"cell\":[" << identity.cellX << "," << identity.cellY << "," << identity.cellZ << "]"
+            << ",\"valid\":" << (identity.valid ? "true" : "false")
+            << ",\"rebaked\":" << (unchanged ? "false" : "true")
+            << ",\"offset_limit_m\":" << offsetLimit
+            << ",\"nonzero_offset_count\":" << gi.CountNonZeroProbeOffsets()
+            << ",\"unsaved_offsets\":" << (gi.HasUnsavedProbeOffsets() ? "true" : "false")
+            << "}";
+        return Ok(request, out.str());
+    }
+
+    if (request.cmd == "restore_gi_probe_offsets")
+    {
+        Renderer& renderer = app.GetRenderer();
+        BakedGI& gi = renderer.GetBakedGI();
+        if (!gi.IsValid())
+            return Fail(request, "NOT_FOUND", "GI probe grid is not baked");
+
+        std::vector<uint32_t> probes;
+        if (EngineJson::HasParam(request.paramsJson, "probe_indices"))
+        {
+            std::vector<int64_t> rawIndices;
+            if (!EngineJson::FindIntArrayParam(request.paramsJson, "probe_indices", rawIndices))
+                return Fail(request, "INVALID_PARAMS", "probe_indices must be an integer array");
+            if (rawIndices.empty() || rawIndices.size() > 64u)
+                return Fail(request, "INVALID_PARAMS", "probe_indices must contain 1 to 64 indexes");
+            std::unordered_set<uint32_t> seen;
+            for (int64_t raw : rawIndices)
+            {
+                if (raw < 0 || raw >= (int64_t)gi.GetProbeCount())
+                    return Fail(request, "INVALID_PARAMS", "probe_indices contains an out-of-range index");
+                const uint32_t probe = (uint32_t)raw;
+                if (!seen.insert(probe).second)
+                    continue;
+                if (!gi.HasProbeOffsetRestore(probe))
+                    return Fail(request, "INVALID_PARAMS", "probe_indices contains a probe with no MCP offset to restore");
+                probes.push_back(probe);
+            }
+        }
+        else
+        {
+            gi.CollectProbeOffsetRestores(probes);
+        }
+
+        std::ostringstream out;
+        out << "{\"count\":" << probes.size() << ",\"probes\":[";
+        uint32_t restored = 0;
+        for (uint32_t probeIndex : probes)
+        {
+            DirectX::XMFLOAT3 baseline = {};
+            if (!gi.GetProbeOffsetRestore(probeIndex, baseline))
+                return Fail(request, "ENGINE_ERROR", "missing restore baseline");
+
+            const DirectX::XMFLOAT3 previous = gi.GetProbeOffset(probeIndex);
+            const bool unchanged = previous.x == baseline.x && previous.y == baseline.y && previous.z == baseline.z;
+            if (!unchanged)
+            {
+                if (!gi.SetProbeOffset(probeIndex, baseline, nullptr, nullptr))
+                    return Fail(request, "ENGINE_ERROR", "failed to restore probe offset");
+                if (!renderer.RebakeSingleGIProbe(&app.GetModel(), probeIndex))
+                {
+                    gi.SetProbeOffset(probeIndex, previous, nullptr, nullptr);
+                    renderer.RebakeSingleGIProbe(&app.GetModel(), probeIndex);
+                    return Fail(request, "ENGINE_ERROR", "GI probe rebake failed");
+                }
+            }
+            gi.ForgetProbeOffsetRestore(probeIndex);
+
+            BakedGI::NearbyProbe identity;
+            if (!gi.DescribeProbe(probeIndex, identity))
+                return Fail(request, "ENGINE_ERROR", "failed to describe restored probe");
+            if (restored != 0)
+                out << ",";
+            AppendProbeOffsetRow(out, identity, previous);
+            ++restored;
+        }
+        out << "],\"nonzero_offset_count\":" << gi.CountNonZeroProbeOffsets()
+            << ",\"unsaved_offsets\":" << (gi.HasUnsavedProbeOffsets() ? "true" : "false")
+            << "}";
+
+        if (restored == 1u)
+            app.RequestBakedGIProbeFold(probes[0]);
+        else if (restored > 1u)
+            app.RequestBakedGIProbeFold(BakedGI::kSingleProbeNone);
+        return Ok(request, out.str());
+    }
+
+    if (request.cmd == "save_gi_probe_offsets")
+    {
+        BakedGI& gi = app.GetRenderer().GetBakedGI();
+        if (!gi.IsValid())
+            return Fail(request, "NOT_FOUND", "GI probe grid is not baked");
+
+        bool confirm = false;
+        if (!EngineJson::FindBoolParam(request.paramsJson, "confirm", confirm) || !confirm)
+            return Fail(request, "INVALID_PARAMS", "confirm must be true");
+
+        if (!gi.SaveProbeLayout(app.GetModel().GetSourcePath()))
+            return Fail(request, "ENGINE_ERROR", "failed to save probe offsets");
+
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "{\"saved\":true,\"nonzero_offset_count\":%u,\"unsaved_offsets\":false}",
+                      gi.CountNonZeroProbeOffsets());
+        return Ok(request, buf);
     }
 
     return Fail(request, "UNKNOWN_CMD", "command is not registered");

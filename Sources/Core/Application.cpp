@@ -521,6 +521,12 @@ BakedGI::ProbeRegionQuery Application::MakeCameraProbeRegionQuery(float radius, 
     return MakeProbeRegionQuery(m_Camera, radius, useFrustum, m_Renderer.GetBakedGI().GetSpacing());
 }
 
+void Application::RequestBakedGIProbeFold(uint32_t singleProbeIndex)
+{
+    m_ProbeFoldWanted = true;
+    m_ProbeFoldSingleIndex = singleProbeIndex;
+}
+
 void Application::Update(float deltaTime)
 {
     // Remote commands run on the main thread before camera integration, so a

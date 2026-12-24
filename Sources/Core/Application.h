@@ -35,6 +35,9 @@ public:
     // Same region description Active Region uses: camera position, radius, and
     // the optional frustum expanded by kActiveFrustumMarginSpacings * spacing.
     BakedGI::ProbeRegionQuery MakeCameraProbeRegionQuery(float radius, bool useFrustum) const;
+    // Ask the next fold to refresh the lit table after a synced probe rebake.
+    // kSingleProbeNone folds the whole grid.
+    void RequestBakedGIProbeFold(uint32_t singleProbeIndex);
 
 private:
     void Initialize();
