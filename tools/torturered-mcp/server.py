@@ -82,6 +82,16 @@ def get_gi_probe_irradiance(
             params["radius_m"] = radius_m
     return _call("get_gi_probe_irradiance", params)
 
+
+@mcp.tool()
+def get_gi_receiver() -> dict:
+    """Return the stored picked surface and the baked GI evaluated at that receiver.
+
+    Requires a Shift+left-click pick in the engine. Uses the pick-time world
+    position, shading normal, and view direction. Does not read the current cursor.
+    """
+    return _call("get_gi_receiver")
+
 #step 3: run mcp server - hand over to SDK
 if __name__ == "__main__":
     mcp.run(transport="stdio")

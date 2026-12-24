@@ -1306,12 +1306,11 @@ VSOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
     if (mode == BAKED_GI_DEBUG_LIT || mode == BAKED_GI_DEBUG_LIT_SKY || mode == BAKED_GI_DEBUG_LIT_SUN ||
         mode == BAKED_GI_DEBUG_EFB || mode == BAKED_GI_DEBUG_CHEBYSHEV)
     {
-        // Lit views show the probes the runtime fetch admits (VALID; the
-        // FILLED donor path is retired). Efb remains a raw bake view
-        // and admits only geometrically valid probes. Chebyshev draws EVERY
-        // probe: invalid ones are red balls, because the fetch still reads
-        // their moments through the tier-0 ladder and leak hunting needs to
-        // see them.
+        // Lit views show the probes the runtime fetch admits (VALID). Efb
+        // remains a raw bake view and admits only geometrically valid probes.
+        // Chebyshev draws EVERY probe: invalid ones are red balls, because the
+        // fetch still reads their moments through the tier-0 ladder and leak
+        // hunting needs to see them.
         if (mode == BAKED_GI_DEBUG_EFB ? !valid : (!hasData && mode != BAKED_GI_DEBUG_CHEBYSHEV))
             return o;
 

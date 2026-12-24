@@ -359,6 +359,25 @@ public:
                                        uint32_t skyMatrixSRVIndex);
     bool ReadProbeIrradianceReadback(uint32_t count, std::vector<ProbeIrradianceSample>& out) const;
 
+    struct ReceiverSample
+    {
+        float    biasedPosition[3] = {};
+        uint32_t cell[3] = {};
+        uint32_t probeIndex[8] = {};
+        uint32_t tier = 0;
+        float    irradiance[3] = {};
+        float    irradianceLum = 0.0f;
+    };
+
+    // On-demand production fetch at one world-space receiver. The caller
+    // executes the list and waits, then calls ReadReceiverReadback.
+    bool RecordReceiverReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
+                                ID3D12RootSignature* rootSignature,
+                                D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                const float worldPosition[3], const float worldNormal[3],
+                                const float viewDirection[3]);
+    bool ReadReceiverReadback(ReceiverSample& out) const;
+
     // CPU shadow. RecordProbeOffsetUpload copies it to the GPU buffer.
     // Returns false when probe is out of range, no buffer exists, or a
     // component is not finite. A request longer than the sphere is scaled
@@ -1055,6 +1074,9 @@ private:
     GPUBuffer m_ProbeIrradianceIndexUpload;
     GPUBuffer m_ProbeIrradianceOut;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_ProbeIrradianceReadback;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_ReceiverPSO; // MCP receiver readback
+    GPUBuffer m_ReceiverOut;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_ReceiverReadback;
     bool     m_PhotonValid = false;
     uint32_t m_PhotonTotal = 0;      // Σ min(count, cap) — set by LogPhotonStats
     uint32_t m_PhotonSunState = 0;

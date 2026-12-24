@@ -121,6 +121,10 @@ public:
     // On-demand lighting readback for MCP. Runs on a synced GPU before BeginFrame.
     bool ReadBakedGIProbeIrradiance(const uint32_t* probeIndices, uint32_t count,
                                     std::vector<BakedGI::ProbeIrradianceSample>& out);
+    bool ReadBakedGIReceiver(const FrameConstants& frame,
+                             const float worldPosition[3], const float worldNormal[3],
+                             const float viewDirection[3],
+                             BakedGI::ReceiverSample& out);
     // On-demand first-bounce photon-map emit for ONE sun hour state. Debug
     // only (the transport bake reads nothing from it); the caller runs it on a
     // synced GPU (the BakeGIProbes pattern) and LogPhotonStats rides the wait.

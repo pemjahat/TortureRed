@@ -83,8 +83,11 @@ static_assert(sizeof(BakedGIProbeIndexLabelParams) <= sizeof(DDGIParams), "probe
 static_assert(sizeof(BakedGIProbeIrradianceParams)             == 36, "probe-irradiance params: size changed");
 static_assert(sizeof(BakedGIProbeIrradianceParams) <= sizeof(DDGIParams), "probe-irradiance params exceed root slot 12");
 static_assert(sizeof(BakedGIProbeIrradianceRecord)             == 96, "probe-irradiance record: size changed");
+static_assert(sizeof(BakedGIReceiverParams)                    == 40, "receiver params: size changed");
+static_assert(sizeof(BakedGIReceiverParams) <= sizeof(DDGIParams), "receiver params exceed root slot 12");
+static_assert(sizeof(BakedGIReceiverRecord)                    == 80, "receiver record: size changed");
 
-static_assert(offsetof(FrameConstants, bakedGIUseFilled)       == 1168, "runtime FILLED flag moved");
+static_assert(offsetof(FrameConstants, bakedGIUseFilled)       == 1168, "bakedGIUseFilled offset moved");
 // The two ray-debug source fields are appended after the last 4-byte scalar,
 // so no pad is needed on either side. Measured with dxc as well: 1172, 1176,
 // and the struct size 1180. Re-measure both sides when a field before these
@@ -537,6 +540,21 @@ void BakedGI::CreatePipelines(ID3D12Device* device, ID3D12RootSignature* rootSig
         {
             computeDesc.CS = { cs.data(), cs.size() };
             device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&m_ProbeIrradiancePSO));
+        }
+    }
+
+    // --- MCP receiver readback (compute, on demand, production fetch) ---
+    {
+        std::cout << "[BakedGI] compiling receiver readback shader..." << std::endl;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+        computeDesc.pRootSignature = rootSignature;
+        auto cs = GraphicsHelper::CompileShader("Shaders/BakedGI_ReceiverReadback.hlsl",
+                                                "ReceiverCS", "cs_6_6");
+        std::cout << "[BakedGI] receiver readback shader: " << (cs.empty() ? "FAILED" : "ok") << std::endl;
+        if (!cs.empty())
+        {
+            computeDesc.CS = { cs.data(), cs.size() };
+            device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&m_ReceiverPSO));
         }
     }
 
@@ -2893,6 +2911,122 @@ bool BakedGI::ReadProbeIrradianceReadback(uint32_t count, std::vector<ProbeIrrad
         out.push_back(sample);
     }
     m_ProbeIrradianceReadback->Unmap(0, nullptr);
+    return true;
+}
+
+bool BakedGI::RecordReceiverReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
+                                     ID3D12RootSignature* rootSignature,
+                                     D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                     const float worldPosition[3], const float worldNormal[3],
+                                     const float viewDirection[3])
+{
+    if (!device || !cmdList || !rootSignature || !m_ReceiverPSO || !m_Valid)
+        return false;
+    if (!worldPosition || !worldNormal || !viewDirection)
+        return false;
+    if (!m_LitProbes.resource || !m_Meta.resource || !m_Visibility.resource)
+        return false;
+    if (m_LitProbes.srvIndex < 0 || m_Meta.srvIndex < 0 || m_Visibility.srvIndex < 0)
+        return false;
+
+    if (!m_ReceiverOut.resource)
+    {
+        if (!CreateStructuredBuffer(m_ReceiverOut, sizeof(BakedGIReceiverRecord), 1,
+                                    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    "SB_BakedGIReceiverOut"))
+        {
+            std::cerr << "[BakedGI] Failed to create the receiver output buffer" << std::endl;
+            return false;
+        }
+
+        D3D12_HEAP_PROPERTIES heapProps = {};
+        heapProps.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(sizeof(BakedGIReceiverRecord));
+        if (FAILED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                   IID_PPV_ARGS(&m_ReceiverReadback))))
+        {
+            std::cerr << "[BakedGI] Failed to create the receiver readback buffer" << std::endl;
+            return false;
+        }
+        GraphicsHelper::SetObjectName(m_ReceiverReadback.Get(), "RB_BakedGIReceiver");
+    }
+    if (m_ReceiverOut.uavIndex < 0 || !m_ReceiverReadback)
+        return false;
+
+    const D3D12_RESOURCE_STATES shaderRead =
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    m_LitProbes.Transition(cmdList, shaderRead);
+    m_Meta.Transition(cmdList, shaderRead);
+    m_Visibility.Transition(cmdList, shaderRead);
+    if (m_ProbeOffsets.resource)
+        m_ProbeOffsets.Transition(cmdList, shaderRead);
+    if (m_SkyVisBinsValid && m_SkyVisBins.resource)
+        m_SkyVisBins.Transition(cmdList, shaderRead);
+    m_ReceiverOut.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    BakedGIReceiverParams p = {};
+    p.outUAVIdx = (uint32_t)m_ReceiverOut.uavIndex;
+    p.posX = worldPosition[0];
+    p.posY = worldPosition[1];
+    p.posZ = worldPosition[2];
+    p.nX = worldNormal[0];
+    p.nY = worldNormal[1];
+    p.nZ = worldNormal[2];
+    p.vX = viewDirection[0];
+    p.vY = viewDirection[1];
+    p.vZ = viewDirection[2];
+
+    cmdList->SetComputeRootSignature(rootSignature);
+    cmdList->SetDescriptorHeaps(1, GraphicsHelper::GetSRVHeapAddress());
+    cmdList->SetComputeRootConstantBufferView(0, frameCBAddress);
+    cmdList->SetComputeRoot32BitConstants(12, sizeof(BakedGIReceiverParams) / 4, &p, 0);
+    cmdList->SetPipelineState(m_ReceiverPSO.Get());
+    cmdList->Dispatch(1, 1, 1);
+
+    D3D12_RESOURCE_BARRIER uav = CD3DX12_RESOURCE_BARRIER::UAV(m_ReceiverOut.resource.Get());
+    cmdList->ResourceBarrier(1, &uav);
+
+    m_ReceiverOut.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cmdList->CopyBufferRegion(m_ReceiverReadback.Get(), 0, m_ReceiverOut.resource.Get(), 0,
+                              sizeof(BakedGIReceiverRecord));
+    m_ReceiverOut.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    m_LitProbes.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_Meta.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    return true;
+}
+
+bool BakedGI::ReadReceiverReadback(ReceiverSample& out) const
+{
+    out = {};
+    if (!m_ReceiverReadback)
+        return false;
+
+    BakedGIReceiverRecord* rec = nullptr;
+    if (FAILED(m_ReceiverReadback->Map(0, nullptr, reinterpret_cast<void**>(&rec))))
+        return false;
+
+    out.biasedPosition[0] = rec->biasedPos.x;
+    out.biasedPosition[1] = rec->biasedPos.y;
+    out.biasedPosition[2] = rec->biasedPos.z;
+    out.cell[0] = rec->cellX;
+    out.cell[1] = rec->cellY;
+    out.cell[2] = rec->cellZ;
+    out.probeIndex[0] = rec->probe0;
+    out.probeIndex[1] = rec->probe1;
+    out.probeIndex[2] = rec->probe2;
+    out.probeIndex[3] = rec->probe3;
+    out.probeIndex[4] = rec->probe4;
+    out.probeIndex[5] = rec->probe5;
+    out.probeIndex[6] = rec->probe6;
+    out.probeIndex[7] = rec->probe7;
+    out.tier = rec->tier;
+    out.irradiance[0] = rec->irradiance.x;
+    out.irradiance[1] = rec->irradiance.y;
+    out.irradiance[2] = rec->irradiance.z;
+    out.irradianceLum = rec->irradianceLum;
+    m_ReceiverReadback->Unmap(0, nullptr);
     return true;
 }
 

@@ -801,7 +801,8 @@ void Renderer::CreateRootSignature()
         std::max(sizeof(BakedGIRayDebugParams), std::max(sizeof(BakedGIIterFoldParams),
         std::max(sizeof(BakedGIPhotonEmitParams),
         std::max(sizeof(BakedGIProbeIrradianceParams),
-        sizeof(DDGIParams))))))))));
+        std::max(sizeof(BakedGIReceiverParams),
+        sizeof(DDGIParams)))))))))));
     rootParameters[12].InitAsConstants(static_cast<UINT>(kParam12Max / 4), 2, 0); // b2: max of all shared-slot params
 
     CD3DX12_STATIC_SAMPLER_DESC samplers[2];
@@ -1297,6 +1298,29 @@ bool Renderer::ReadBakedGIProbeIrradiance(const uint32_t* probeIndices, uint32_t
     if (!recorded)
         return false;
     return m_BakedGI.ReadProbeIrradianceReadback(count, out);
+}
+
+bool Renderer::ReadBakedGIReceiver(const FrameConstants& frame,
+                                   const float worldPosition[3], const float worldNormal[3],
+                                   const float viewDirection[3],
+                                   BakedGI::ReceiverSample& out)
+{
+    out = {};
+    if (!worldPosition || !worldNormal || !viewDirection || !m_BakedGI.IsValid())
+        return false;
+
+    memcpy(m_FrameCB.cpuPtr, &frame, sizeof(FrameConstants));
+
+    CHECK_HR(m_CommandAllocator->Reset(), "CommandAllocator Reset failed");
+    CHECK_HR(m_CommandList->Reset(m_CommandAllocator.Get(), nullptr), "CommandList Reset failed");
+
+    const bool recorded = m_BakedGI.RecordReceiverReadback(
+        m_Device.Get(), m_CommandList.Get(), m_RootSignature.Get(),
+        m_FrameCB.gpuAddress, worldPosition, worldNormal, viewDirection);
+    ExecuteCommandList();
+    if (!recorded)
+        return false;
+    return m_BakedGI.ReadReceiverReadback(out);
 }
 
 void Renderer::DrawBakedGIProbeDebug(Model* model, const FrameConstants& frame, uint32_t outputWidth, uint32_t outputHeight)

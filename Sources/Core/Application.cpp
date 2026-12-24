@@ -777,9 +777,7 @@ void Application::Update(float deltaTime)
         // sentinels alone, so it never reads a stale or absent buffer.
         m_FrameConstants.bakedGIVisBinsSRVIndex       = gi.GetSkyVisBinsSRVIndex();
         m_FrameConstants.bakedGIAmbientMatrixSRVIndex = m_Renderer.GetSkyMatrixSRVIndex();
-        // FILLED runtime eligibility is retired with the dilation feature: no
-        // bake stage sets the FILLED meta bit any more, so the flag is inert.
-        // The FIELD stays: FrameConstants is append-only by house discipline.
+        // Retired padding. The FIELD stays: FrameConstants is append-only.
         m_FrameConstants.bakedGIUseFilled          = 0u;
         m_FrameConstants.bakedGIDebugView          = (uint32_t)m_BakedGIDebugView;
         m_FrameConstants.bakedGIDebugScale         = m_BakedGIDebugScale;

@@ -257,5 +257,65 @@ EngineResponse HandleEngineCommand(Application& app, const EngineJson::Request& 
         return Ok(request, out.str());
     }
 
+    if (request.cmd == "get_gi_receiver")
+    {
+        Renderer& renderer = app.GetRenderer();
+        if (!renderer.HasPickedSurface())
+            return Fail(request, "NOT_FOUND", "no surface picked; Shift+left-click a surface first");
+
+        const PickedSurface& pick = renderer.GetPickedSurface();
+        const FrameConstants& frame = app.GetFrameConstants();
+        BakedGI& gi = renderer.GetBakedGI();
+        if (!gi.IsValid())
+            return Fail(request, "NOT_FOUND", "GI probe grid is not baked");
+
+        BakedGI::ReceiverSample sample;
+        if (!renderer.ReadBakedGIReceiver(frame, pick.worldPosition, pick.worldNormal,
+                                          pick.viewDirection, sample))
+            return Fail(request, "ENGINE_ERROR", "GI receiver readback failed");
+
+        const float invPi = 1.0f / PI;
+        const float indirect[3] = {
+            pick.albedo[0] * invPi * sample.irradiance[0],
+            pick.albedo[1] * invPi * sample.irradiance[1],
+            pick.albedo[2] * invPi * sample.irradiance[2]
+        };
+        const char* tierName = (sample.tier == 2u) ? "chebyshev"
+            : ((sample.tier == 1u) ? "backface" : "trilinear");
+
+        std::ostringstream out;
+        out << "{\"world_position\":"
+            << EngineJson::FloatArray3(pick.worldPosition[0], pick.worldPosition[1], pick.worldPosition[2])
+            << ",\"world_normal\":"
+            << EngineJson::FloatArray3(pick.worldNormal[0], pick.worldNormal[1], pick.worldNormal[2])
+            << ",\"view_direction\":"
+            << EngineJson::FloatArray3(pick.viewDirection[0], pick.viewDirection[1], pick.viewDirection[2])
+            << ",\"albedo\":"
+            << EngineJson::FloatArray3(pick.albedo[0], pick.albedo[1], pick.albedo[2])
+            << ",\"roughness\":" << pick.roughness
+            << ",\"metallic\":" << pick.metallic
+            << ",\"pixel\":[" << pick.pixelX << "," << pick.pixelY << "]";
+
+        char giBuf[1024];
+        std::snprintf(giBuf, sizeof(giBuf),
+                      ",\"biased_position\":%s,\"cell\":[%u,%u,%u],"
+                      "\"probe_indices\":[%u,%u,%u,%u,%u,%u,%u,%u],"
+                      "\"tier\":%u,\"tier_name\":\"%s\","
+                      "\"irradiance\":%s,\"indirect_diffuse\":%s,\"irradiance_lum\":%.6f}",
+                      EngineJson::FloatArray3(sample.biasedPosition[0], sample.biasedPosition[1],
+                                              sample.biasedPosition[2]).c_str(),
+                      sample.cell[0], sample.cell[1], sample.cell[2],
+                      sample.probeIndex[0], sample.probeIndex[1], sample.probeIndex[2],
+                      sample.probeIndex[3], sample.probeIndex[4], sample.probeIndex[5],
+                      sample.probeIndex[6], sample.probeIndex[7],
+                      sample.tier, tierName,
+                      EngineJson::FloatArray3(sample.irradiance[0], sample.irradiance[1],
+                                              sample.irradiance[2]).c_str(),
+                      EngineJson::FloatArray3(indirect[0], indirect[1], indirect[2]).c_str(),
+                      sample.irradianceLum);
+        out << giBuf;
+        return Ok(request, out.str());
+    }
+
     return Fail(request, "UNKNOWN_CMD", "command is not registered");
 }

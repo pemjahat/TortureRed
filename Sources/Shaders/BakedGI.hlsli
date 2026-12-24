@@ -207,28 +207,20 @@ float BakedGIRayRecShadowStatus(float rec6w)
 //   bit 3: unused. Was the "> 3x spacing" far rule. Frontface distance is
 //          clamped at 2x spacing, so that comparison never saw a real
 //          frontface, and an all-backface probe is already DEAD_BACKFACE.
-//   bit 4: FILLED by bake-time donor dilation — RETIRED: no writer sets this
-//          bit since the dilation pass was removed (2026-11-06, dead probes'
-//          cells rarely enter a receiver's trilinear cage, so the donor-filled
-//          data was never fetched). The bit stays reserved so the meta bit
-//          numbering and every existing comment stay stable.
+//   bit 4: unused. Was FILLED by bake-time donor dilation, removed 2026-11-06.
 // ---------------------------------------------------------------------------
 #define BAKED_GI_META_VALID         0x1u
 #define BAKED_GI_META_DEAD_BACKFACE 0x4u
-#define BAKED_GI_META_FILLED        0x10u // RETIRED: no writer since the dilation removal
 
 // Bake and debug consumers use this helper: data exists when the probe is
-// geometrically valid. The FILLED bit is retired (no writer), so this is the
-// VALID test; the historical spelling stays for the placement view's gate.
+// geometrically valid.
 bool BakedGIProbeHasData(uint meta)
 {
-    return (meta & (BAKED_GI_META_VALID | BAKED_GI_META_FILLED)) != 0u;
+    return (meta & BAKED_GI_META_VALID) != 0u;
 }
 
 // Runtime receiver eligibility: VALID only. A probe that failed the geometric
-// classification has no trusted runtime data, and the retired FILLED path that
-// once admitted donor-backed probes no longer exists. For every VALID probe
-// this is the same verdict the previous two-path form gave.
+// classification has no trusted runtime data.
 bool BakedGIProbeHasRuntimeData(uint meta)
 {
     return (meta & BAKED_GI_META_VALID) != 0u;
@@ -641,8 +633,18 @@ float BakedGIChebyshev(float2 m, float d)
 //   - ConstantBuffer<FrameConstants> FrameCB : register(b0)
 //   - EvalSH9Basis (PBR.hlsl, included via Common.hlsl / CommonTracing.hlsl)
 // ---------------------------------------------------------------------------
-float3 SampleBakedGIProbeFrom(uint litSrvIndex, float3 worldPos, float3 N, float3 V)
+struct BakedGIReceiverEval
 {
+    float3 irradiance;
+    float3 biasedPos;
+    uint3  cell;
+    uint   probeIndex[8];
+    uint   tier;
+};
+
+BakedGIReceiverEval SampleBakedGIReceiverFrom(uint litSrvIndex, float3 worldPos, float3 N, float3 V)
+{
+    BakedGIReceiverEval result = (BakedGIReceiverEval)0;
     uint3  dims    = uint3(FrameCB.bakedGIDimX, FrameCB.bakedGIDimY, FrameCB.bakedGIDimZ);
     float3 gridMin = float3(FrameCB.bakedGIGridMinX, FrameCB.bakedGIGridMinY, FrameCB.bakedGIGridMinZ);
     float  spacing = FrameCB.bakedGISpacing;
@@ -664,6 +666,15 @@ float3 SampleBakedGIProbeFrom(uint litSrvIndex, float3 worldPos, float3 N, float
     int3   base = int3(min(floor(t), max(dims - 2.0f, float3(0.0f, 0.0f, 0.0f))));
     float3 f    = t - base;
 
+    result.biasedPos = xq;
+    result.cell = uint3(base);
+    [unroll]
+    for (uint pk = 0; pk < 8; ++pk)
+    {
+        int3 off = int3(pk & 1u, (pk >> 1u) & 1u, (pk >> 2u) & 1u);
+        result.probeIndex[pk] = BakedGIFlatten(base + off, dims);
+    }
+
     StructuredBuffer<float4> lit  = ResourceDescriptorHeap[litSrvIndex];
     StructuredBuffer<uint>   meta = ResourceDescriptorHeap[FrameCB.bakedGIProbeMetaSRVIndex];
     StructuredBuffer<float2> vis  = ResourceDescriptorHeap[FrameCB.bakedGIProbeVisSRVIndex];
@@ -683,7 +694,6 @@ float3 SampleBakedGIProbeFrom(uint litSrvIndex, float3 worldPos, float3 N, float
         const uint metaWord = meta[flat];
         if (!BakedGIProbeHasRuntimeData(metaWord))
             continue;
-        const bool filled = (metaWord & BAKED_GI_META_FILLED) != 0u;
         wTri[k] = w;
 
         if (!visOn)
@@ -695,9 +705,8 @@ float3 SampleBakedGIProbeFrom(uint litSrvIndex, float3 worldPos, float3 N, float
         float  dist    = length(toProbe);
         if (dist < 1e-4f)
         {
-            // A filled origin has no trusted moments, even at zero distance.
             wBF[k] = w;
-            wFull[k] = filled ? 0.0f : w;
+            wFull[k] = w;
             continue;
         }
 
@@ -716,9 +725,7 @@ float3 SampleBakedGIProbeFrom(uint litSrvIndex, float3 worldPos, float3 N, float
         float  back   = (dSurf < 1e-4f) ? 1.0f : saturate(dot(N, toSurf / dSurf));
 
         wBF[k] = w * back;
-        // Filled probes keep trilinear and backface weights but never read their
-        // fixed-origin moments. They cannot enter the full Chebyshev tier.
-        if (back > 0.0f && !filled)
+        if (back > 0.0f)
         {
             // Moment lookup: the map stores rays fired FROM the probe, so the
             // occlusion test needs the probe->receiver direction — the NEGATION
@@ -738,6 +745,7 @@ float3 SampleBakedGIProbeFrom(uint litSrvIndex, float3 worldPos, float3 N, float
     [unroll]
     for (uint k1 = 0; k1 < 8; ++k1) { sumFull += wFull[k1]; sumBF += wBF[k1]; }
     const uint tier = (sumFull > 1e-4f) ? 2u : ((sumBF > 1e-4f) ? 1u : 0u);
+    result.tier = tier;
 
     // Pass 2 — blend SH coefficients with the selected tier's weights. The
     // sky-ambient bins (option A) ride the SAME weights: each cage member
@@ -777,7 +785,10 @@ float3 SampleBakedGIProbeFrom(uint litSrvIndex, float3 worldPos, float3 N, float
     }
 
     if (wsum < 1e-6f)
-        return float3(0.0f, 0.0f, 0.0f);
+    {
+        result.irradiance = float3(0.0f, 0.0f, 0.0f);
+        return result;
+    }
 
     // Occluded direct sky (option A): fold the blended per-bin visibility
     // through the fold's ambient matrix, ONCE, before the shared /wsum
@@ -815,7 +826,13 @@ float3 SampleBakedGIProbeFrom(uint litSrvIndex, float3 worldPos, float3 N, float
         coef[lm2] /= wsum;
         E += coef[lm2] * basis[lm2];
     }
-    return max(E, 0.0f.xxx);
+    result.irradiance = max(E, 0.0f.xxx);
+    return result;
+}
+
+float3 SampleBakedGIProbeFrom(uint litSrvIndex, float3 worldPos, float3 N, float3 V)
+{
+    return SampleBakedGIReceiverFrom(litSrvIndex, worldPos, N, V).irradiance;
 }
 
 // Normal runtime fetch: the TOTAL lit table (sky + sun, written every frame by

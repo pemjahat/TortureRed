@@ -453,9 +453,7 @@ struct FrameConstants {
     uint   _sunDirPad1;             //           16-byte boundary this field needs
     float4 bakedGISunDir;           // 1152: xyz = to-sun unit direction, w = sun exists
 
-    // Runtime data eligibility for FILLED probes — RETIRED and INERT: no bake
-    // stage sets the FILLED meta bit since the dilation feature was removed
-    // (2026-11-06), and the CPU publishes 0. The FIELD stays because
+    // Retired padding. The CPU publishes 0. The FIELD stays because
     // FrameConstants is append-only by house discipline; removing a mid-struct
     // field would shift the ray-debug and photon offsets.
     // Appended after the float4. Measured on both sides: offset 1168. The upload
@@ -1327,6 +1325,29 @@ struct BakedGIProbeIrradianceParams {
     uint metaSRVIdx;            // per-probe validity bits
     uint visBinsSRVIdx;         // 16 open fractions per probe, or 0xFFFFFFFF
     uint ambientMatrixSRVIdx;   // sky ambient matrix, or 0xFFFFFFFF
+};
+
+// MCP receiver sample at one picked surface. Production SampleBakedGIProbeFrom
+// math, plus the biased lookup point, cage cell, eight probe IDs, and tier.
+struct BakedGIReceiverParams {
+    uint  outUAVIdx;
+    float posX, posY, posZ;
+    float nX, nY, nZ;
+    float vX, vY, vZ;
+};
+
+// 80 B, 16-byte aligned.
+struct BakedGIReceiverRecord {
+    float3 biasedPos;
+    float  pad0;
+    uint   cellX;
+    uint   cellY;
+    uint   cellZ;
+    uint   tier;                // 0 trilinear, 1 backface, 2 Chebyshev
+    uint   probe0, probe1, probe2, probe3;
+    uint   probe4, probe5, probe6, probe7;
+    float3 irradiance;
+    float  irradianceLum;
 };
 
 // One compact lighting record. 96 B, 16-byte aligned, matching the HLSL
