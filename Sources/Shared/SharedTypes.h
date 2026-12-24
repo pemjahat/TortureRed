@@ -1350,6 +1350,60 @@ struct BakedGIReceiverRecord {
     float  irradianceLum;
 };
 
+// MCP cage-member dump for one picked receiver. Same production fetch as
+// BakedGIReceiverRecord, plus the eight interpolation rows.
+struct BakedGIReceiverWeightRow {
+    uint   probeIndex;
+    uint   cellX;
+    uint   cellY;
+    uint   cellZ;
+    uint   valid;
+    uint   sampledMoments;
+    uint   pad0;
+    uint   pad1;
+    float3 worldPos;
+    float  dist;
+    float3 offset;
+    float  trilinear;
+    float  wTri;
+    float  backface;
+    float  wBF;
+    float  momentMean;
+    float  momentMeanSq;
+    float  variance;
+    float  chebyshev;
+    float  wFull;
+    float  selectedWeight;
+    float  normalizedWeight;
+    float  pad2;
+    float  pad3;
+    float3 signedIrradiance;
+    float  pad4;
+};
+
+// 1120 B: 96 B header + 8 * 128 B rows.
+struct BakedGIReceiverWeightsRecord {
+    float3 biasedPos;
+    float  pad0;
+    uint   cellX;
+    uint   cellY;
+    uint   cellZ;
+    uint   tier;
+    uint   visCheck;
+    uint   pad1;
+    uint   pad2;
+    uint   pad3;
+    float  sumTri;
+    float  sumBF;
+    float  sumFull;
+    float  wsum;
+    float3 irradiance;
+    float  irradianceLum;
+    float3 irradianceUnclamped;
+    float  pad4;
+    BakedGIReceiverWeightRow rows[8];
+};
+
 // One compact lighting record. 96 B, 16-byte aligned, matching the HLSL
 // structured-buffer layout. CPU fills identity fields separately.
 struct BakedGIProbeIrradianceRecord {

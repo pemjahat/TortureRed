@@ -86,6 +86,8 @@ static_assert(sizeof(BakedGIProbeIrradianceRecord)             == 96, "probe-irr
 static_assert(sizeof(BakedGIReceiverParams)                    == 40, "receiver params: size changed");
 static_assert(sizeof(BakedGIReceiverParams) <= sizeof(DDGIParams), "receiver params exceed root slot 12");
 static_assert(sizeof(BakedGIReceiverRecord)                    == 80, "receiver record: size changed");
+static_assert(sizeof(BakedGIReceiverWeightRow)                 == 128, "receiver weight row: size changed");
+static_assert(sizeof(BakedGIReceiverWeightsRecord)             == 1120, "receiver weights record: size changed");
 
 static_assert(offsetof(FrameConstants, bakedGIUseFilled)       == 1168, "bakedGIUseFilled offset moved");
 // The two ray-debug source fields are appended after the last 4-byte scalar,
@@ -555,6 +557,21 @@ void BakedGI::CreatePipelines(ID3D12Device* device, ID3D12RootSignature* rootSig
         {
             computeDesc.CS = { cs.data(), cs.size() };
             device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&m_ReceiverPSO));
+        }
+    }
+
+    // --- MCP receiver cage-weight dump (compute, on demand, production fetch) ---
+    {
+        std::cout << "[BakedGI] compiling receiver weights shader..." << std::endl;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+        computeDesc.pRootSignature = rootSignature;
+        auto cs = GraphicsHelper::CompileShader("Shaders/BakedGI_ReceiverReadback.hlsl",
+                                                "ReceiverWeightsCS", "cs_6_6");
+        std::cout << "[BakedGI] receiver weights shader: " << (cs.empty() ? "FAILED" : "ok") << std::endl;
+        if (!cs.empty())
+        {
+            computeDesc.CS = { cs.data(), cs.size() };
+            device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&m_ReceiverWeightsPSO));
         }
     }
 
@@ -3027,6 +3044,154 @@ bool BakedGI::ReadReceiverReadback(ReceiverSample& out) const
     out.irradiance[2] = rec->irradiance.z;
     out.irradianceLum = rec->irradianceLum;
     m_ReceiverReadback->Unmap(0, nullptr);
+    return true;
+}
+
+bool BakedGI::RecordReceiverWeightsReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
+                                            ID3D12RootSignature* rootSignature,
+                                            D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                            const float worldPosition[3], const float worldNormal[3],
+                                            const float viewDirection[3])
+{
+    if (!device || !cmdList || !rootSignature || !m_ReceiverWeightsPSO || !m_Valid)
+        return false;
+    if (!worldPosition || !worldNormal || !viewDirection)
+        return false;
+    if (!m_LitProbes.resource || !m_Meta.resource || !m_Visibility.resource)
+        return false;
+    if (m_LitProbes.srvIndex < 0 || m_Meta.srvIndex < 0 || m_Visibility.srvIndex < 0)
+        return false;
+
+    if (!m_ReceiverWeightsOut.resource)
+    {
+        if (!CreateStructuredBuffer(m_ReceiverWeightsOut, sizeof(BakedGIReceiverWeightsRecord), 1,
+                                    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    "SB_BakedGIReceiverWeightsOut"))
+        {
+            std::cerr << "[BakedGI] Failed to create the receiver weights output buffer" << std::endl;
+            return false;
+        }
+
+        D3D12_HEAP_PROPERTIES heapProps = {};
+        heapProps.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(sizeof(BakedGIReceiverWeightsRecord));
+        if (FAILED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                   IID_PPV_ARGS(&m_ReceiverWeightsReadback))))
+        {
+            std::cerr << "[BakedGI] Failed to create the receiver weights readback buffer" << std::endl;
+            return false;
+        }
+        GraphicsHelper::SetObjectName(m_ReceiverWeightsReadback.Get(), "RB_BakedGIReceiverWeights");
+    }
+    if (m_ReceiverWeightsOut.uavIndex < 0 || !m_ReceiverWeightsReadback)
+        return false;
+
+    const D3D12_RESOURCE_STATES shaderRead =
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    m_LitProbes.Transition(cmdList, shaderRead);
+    m_Meta.Transition(cmdList, shaderRead);
+    m_Visibility.Transition(cmdList, shaderRead);
+    if (m_ProbeOffsets.resource)
+        m_ProbeOffsets.Transition(cmdList, shaderRead);
+    if (m_SkyVisBinsValid && m_SkyVisBins.resource)
+        m_SkyVisBins.Transition(cmdList, shaderRead);
+    m_ReceiverWeightsOut.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    BakedGIReceiverParams p = {};
+    p.outUAVIdx = (uint32_t)m_ReceiverWeightsOut.uavIndex;
+    p.posX = worldPosition[0];
+    p.posY = worldPosition[1];
+    p.posZ = worldPosition[2];
+    p.nX = worldNormal[0];
+    p.nY = worldNormal[1];
+    p.nZ = worldNormal[2];
+    p.vX = viewDirection[0];
+    p.vY = viewDirection[1];
+    p.vZ = viewDirection[2];
+
+    cmdList->SetComputeRootSignature(rootSignature);
+    cmdList->SetDescriptorHeaps(1, GraphicsHelper::GetSRVHeapAddress());
+    cmdList->SetComputeRootConstantBufferView(0, frameCBAddress);
+    cmdList->SetComputeRoot32BitConstants(12, sizeof(BakedGIReceiverParams) / 4, &p, 0);
+    cmdList->SetPipelineState(m_ReceiverWeightsPSO.Get());
+    cmdList->Dispatch(1, 1, 1);
+
+    D3D12_RESOURCE_BARRIER uav = CD3DX12_RESOURCE_BARRIER::UAV(m_ReceiverWeightsOut.resource.Get());
+    cmdList->ResourceBarrier(1, &uav);
+
+    m_ReceiverWeightsOut.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cmdList->CopyBufferRegion(m_ReceiverWeightsReadback.Get(), 0, m_ReceiverWeightsOut.resource.Get(), 0,
+                              sizeof(BakedGIReceiverWeightsRecord));
+    m_ReceiverWeightsOut.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    m_LitProbes.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_Meta.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    return true;
+}
+
+bool BakedGI::ReadReceiverWeightsReadback(ReceiverWeightsSample& out) const
+{
+    out = {};
+    if (!m_ReceiverWeightsReadback)
+        return false;
+
+    BakedGIReceiverWeightsRecord* rec = nullptr;
+    if (FAILED(m_ReceiverWeightsReadback->Map(0, nullptr, reinterpret_cast<void**>(&rec))))
+        return false;
+
+    out.biasedPosition[0] = rec->biasedPos.x;
+    out.biasedPosition[1] = rec->biasedPos.y;
+    out.biasedPosition[2] = rec->biasedPos.z;
+    out.cell[0] = rec->cellX;
+    out.cell[1] = rec->cellY;
+    out.cell[2] = rec->cellZ;
+    out.tier = rec->tier;
+    out.visCheck = rec->visCheck;
+    out.sumTri = rec->sumTri;
+    out.sumBF = rec->sumBF;
+    out.sumFull = rec->sumFull;
+    out.wsum = rec->wsum;
+    out.irradiance[0] = rec->irradiance.x;
+    out.irradiance[1] = rec->irradiance.y;
+    out.irradiance[2] = rec->irradiance.z;
+    out.irradianceLum = rec->irradianceLum;
+    out.irradianceUnclamped[0] = rec->irradianceUnclamped.x;
+    out.irradianceUnclamped[1] = rec->irradianceUnclamped.y;
+    out.irradianceUnclamped[2] = rec->irradianceUnclamped.z;
+    for (uint32_t k = 0; k < 8u; ++k)
+    {
+        const BakedGIReceiverWeightRow& src = rec->rows[k];
+        ReceiverWeightRow& dst = out.rows[k];
+        dst.probeIndex = src.probeIndex;
+        dst.cell[0] = src.cellX;
+        dst.cell[1] = src.cellY;
+        dst.cell[2] = src.cellZ;
+        dst.valid = src.valid != 0u;
+        dst.sampledMoments = src.sampledMoments != 0u;
+        dst.worldPosition[0] = src.worldPos.x;
+        dst.worldPosition[1] = src.worldPos.y;
+        dst.worldPosition[2] = src.worldPos.z;
+        dst.offset[0] = src.offset.x;
+        dst.offset[1] = src.offset.y;
+        dst.offset[2] = src.offset.z;
+        dst.dist = src.dist;
+        dst.trilinear = src.trilinear;
+        dst.wTri = src.wTri;
+        dst.backface = src.backface;
+        dst.wBF = src.wBF;
+        dst.momentMean = src.momentMean;
+        dst.momentMeanSq = src.momentMeanSq;
+        dst.variance = src.variance;
+        dst.chebyshev = src.chebyshev;
+        dst.wFull = src.wFull;
+        dst.selectedWeight = src.selectedWeight;
+        dst.normalizedWeight = src.normalizedWeight;
+        dst.signedIrradiance[0] = src.signedIrradiance.x;
+        dst.signedIrradiance[1] = src.signedIrradiance.y;
+        dst.signedIrradiance[2] = src.signedIrradiance.z;
+    }
+    m_ReceiverWeightsReadback->Unmap(0, nullptr);
     return true;
 }
 

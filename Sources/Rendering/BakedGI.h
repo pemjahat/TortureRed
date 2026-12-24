@@ -378,6 +378,52 @@ public:
                                 const float viewDirection[3]);
     bool ReadReceiverReadback(ReceiverSample& out) const;
 
+    struct ReceiverWeightRow
+    {
+        uint32_t probeIndex = 0;
+        uint32_t cell[3] = {};
+        bool     valid = false;
+        bool     sampledMoments = false;
+        float    worldPosition[3] = {};
+        float    offset[3] = {};
+        float    dist = 0.0f;
+        float    trilinear = 0.0f;
+        float    wTri = 0.0f;
+        float    backface = 0.0f;
+        float    wBF = 0.0f;
+        float    momentMean = 0.0f;
+        float    momentMeanSq = 0.0f;
+        float    variance = 0.0f;
+        float    chebyshev = 0.0f;
+        float    wFull = 0.0f;
+        float    selectedWeight = 0.0f;
+        float    normalizedWeight = 0.0f;
+        float    signedIrradiance[3] = {};
+    };
+
+    struct ReceiverWeightsSample
+    {
+        float    biasedPosition[3] = {};
+        uint32_t cell[3] = {};
+        uint32_t tier = 0;
+        uint32_t visCheck = 0;
+        float    sumTri = 0.0f;
+        float    sumBF = 0.0f;
+        float    sumFull = 0.0f;
+        float    wsum = 0.0f;
+        float    irradiance[3] = {};
+        float    irradianceLum = 0.0f;
+        float    irradianceUnclamped[3] = {};
+        ReceiverWeightRow rows[8] = {};
+    };
+
+    bool RecordReceiverWeightsReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
+                                       ID3D12RootSignature* rootSignature,
+                                       D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                       const float worldPosition[3], const float worldNormal[3],
+                                       const float viewDirection[3]);
+    bool ReadReceiverWeightsReadback(ReceiverWeightsSample& out) const;
+
     // CPU shadow. RecordProbeOffsetUpload copies it to the GPU buffer.
     // Returns false when probe is out of range, no buffer exists, or a
     // component is not finite. A request longer than the sphere is scaled
@@ -1077,6 +1123,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_ReceiverPSO; // MCP receiver readback
     GPUBuffer m_ReceiverOut;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_ReceiverReadback;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_ReceiverWeightsPSO; // MCP cage-weight dump
+    GPUBuffer m_ReceiverWeightsOut;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_ReceiverWeightsReadback;
     bool     m_PhotonValid = false;
     uint32_t m_PhotonTotal = 0;      // Σ min(count, cap) — set by LogPhotonStats
     uint32_t m_PhotonSunState = 0;

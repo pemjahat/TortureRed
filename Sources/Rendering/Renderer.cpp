@@ -1323,6 +1323,29 @@ bool Renderer::ReadBakedGIReceiver(const FrameConstants& frame,
     return m_BakedGI.ReadReceiverReadback(out);
 }
 
+bool Renderer::ReadBakedGIReceiverWeights(const FrameConstants& frame,
+                                          const float worldPosition[3], const float worldNormal[3],
+                                          const float viewDirection[3],
+                                          BakedGI::ReceiverWeightsSample& out)
+{
+    out = {};
+    if (!worldPosition || !worldNormal || !viewDirection || !m_BakedGI.IsValid())
+        return false;
+
+    memcpy(m_FrameCB.cpuPtr, &frame, sizeof(FrameConstants));
+
+    CHECK_HR(m_CommandAllocator->Reset(), "CommandAllocator Reset failed");
+    CHECK_HR(m_CommandList->Reset(m_CommandAllocator.Get(), nullptr), "CommandList Reset failed");
+
+    const bool recorded = m_BakedGI.RecordReceiverWeightsReadback(
+        m_Device.Get(), m_CommandList.Get(), m_RootSignature.Get(),
+        m_FrameCB.gpuAddress, worldPosition, worldNormal, viewDirection);
+    ExecuteCommandList();
+    if (!recorded)
+        return false;
+    return m_BakedGI.ReadReceiverWeightsReadback(out);
+}
+
 void Renderer::DrawBakedGIProbeDebug(Model* model, const FrameConstants& frame, uint32_t outputWidth, uint32_t outputHeight)
 {
     if (!m_BakedGI.IsValid())

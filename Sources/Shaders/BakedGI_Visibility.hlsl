@@ -150,7 +150,9 @@ void main(uint3 gt : SV_GroupThreadID, uint3 gid : SV_GroupID)
         ray.TMin      = 0.001f;
         ray.TMax      = 1e4f;
         RayQuery<RAY_FLAG_NONE> q;
-        q.TraceRayInline(g_Scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFF, ray);
+        // For chebyshev, first hit and end search is not suitable, because need to traverse and find closest
+        // Hit and end search good for shadow test (it matter for find if ray blocked)
+        q.TraceRayInline(g_Scene, RAY_FLAG_NONE, 0xFF, ray);
         while (q.Proceed()) { PROCESS_ALPHA_MASK(q, rng); }
 
         // Misses and hits beyond the sky distance are indistinguishable to a

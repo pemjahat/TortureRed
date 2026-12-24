@@ -125,6 +125,10 @@ public:
                              const float worldPosition[3], const float worldNormal[3],
                              const float viewDirection[3],
                              BakedGI::ReceiverSample& out);
+    bool ReadBakedGIReceiverWeights(const FrameConstants& frame,
+                                    const float worldPosition[3], const float worldNormal[3],
+                                    const float viewDirection[3],
+                                    BakedGI::ReceiverWeightsSample& out);
     // On-demand first-bounce photon-map emit for ONE sun hour state. Debug
     // only (the transport bake reads nothing from it); the caller runs it on a
     // synced GPU (the BakeGIProbes pattern) and LogPhotonStats rides the wait.

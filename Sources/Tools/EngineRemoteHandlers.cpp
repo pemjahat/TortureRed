@@ -317,5 +317,103 @@ EngineResponse HandleEngineCommand(Application& app, const EngineJson::Request& 
         return Ok(request, out.str());
     }
 
+    if (request.cmd == "get_gi_receiver_weights")
+    {
+        Renderer& renderer = app.GetRenderer();
+        if (!renderer.HasPickedSurface())
+            return Fail(request, "NOT_FOUND", "no surface picked; Shift+left-click a surface first");
+
+        const PickedSurface& pick = renderer.GetPickedSurface();
+        const FrameConstants& frame = app.GetFrameConstants();
+        BakedGI& gi = renderer.GetBakedGI();
+        if (!gi.IsValid())
+            return Fail(request, "NOT_FOUND", "GI probe grid is not baked");
+
+        BakedGI::ReceiverWeightsSample sample;
+        if (!renderer.ReadBakedGIReceiverWeights(frame, pick.worldPosition, pick.worldNormal,
+                                                 pick.viewDirection, sample))
+            return Fail(request, "ENGINE_ERROR", "GI receiver weights readback failed");
+
+        const float invPi = 1.0f / PI;
+        const float indirect[3] = {
+            pick.albedo[0] * invPi * sample.irradiance[0],
+            pick.albedo[1] * invPi * sample.irradiance[1],
+            pick.albedo[2] * invPi * sample.irradiance[2]
+        };
+        const char* tierName = (sample.tier == 2u) ? "chebyshev"
+            : ((sample.tier == 1u) ? "backface" : "trilinear");
+
+        std::ostringstream out;
+        out << "{\"world_position\":"
+            << EngineJson::FloatArray3(pick.worldPosition[0], pick.worldPosition[1], pick.worldPosition[2])
+            << ",\"world_normal\":"
+            << EngineJson::FloatArray3(pick.worldNormal[0], pick.worldNormal[1], pick.worldNormal[2])
+            << ",\"view_direction\":"
+            << EngineJson::FloatArray3(pick.viewDirection[0], pick.viewDirection[1], pick.viewDirection[2])
+            << ",\"biased_position\":"
+            << EngineJson::FloatArray3(sample.biasedPosition[0], sample.biasedPosition[1],
+                                       sample.biasedPosition[2])
+            << ",\"cell\":[" << sample.cell[0] << "," << sample.cell[1] << "," << sample.cell[2] << "]"
+            << ",\"vis_check\":" << (sample.visCheck != 0u ? "true" : "false")
+            << ",\"tier\":" << sample.tier
+            << ",\"tier_name\":\"" << tierName << "\""
+            << ",\"sum_tri\":" << sample.sumTri
+            << ",\"sum_bf\":" << sample.sumBF
+            << ",\"sum_full\":" << sample.sumFull
+            << ",\"wsum\":" << sample.wsum
+            << ",\"irradiance\":"
+            << EngineJson::FloatArray3(sample.irradiance[0], sample.irradiance[1], sample.irradiance[2])
+            << ",\"irradiance_unclamped\":"
+            << EngineJson::FloatArray3(sample.irradianceUnclamped[0], sample.irradianceUnclamped[1],
+                                       sample.irradianceUnclamped[2])
+            << ",\"indirect_diffuse\":"
+            << EngineJson::FloatArray3(indirect[0], indirect[1], indirect[2])
+            << ",\"irradiance_lum\":" << sample.irradianceLum
+            << ",\"rows\":[";
+
+        for (uint32_t k = 0; k < 8u; ++k)
+        {
+            const BakedGI::ReceiverWeightRow& row = sample.rows[k];
+            const char* reason = "rejected";
+            if (!row.valid)
+                reason = "invalid";
+            else if (row.selectedWeight > 0.0f)
+                reason = "accepted";
+            else if (sample.visCheck == 0u)
+                reason = "zero_trilinear";
+            else if (row.dist >= 1e-4f && row.backface <= 0.0f)
+                reason = "backface";
+            else if (row.wBF > 0.0f && row.wFull <= 0.0f)
+                reason = "chebyshev";
+
+            if (k != 0)
+                out << ",";
+            char buf[1536];
+            std::snprintf(buf, sizeof(buf),
+                          "{\"corner\":%u,\"index\":%u,\"cell\":[%u,%u,%u],\"valid\":%s,"
+                          "\"offset\":%s,\"world_position\":%s,\"distance_m\":%.6f,"
+                          "\"trilinear\":%.6f,\"w_tri\":%.6f,\"backface\":%.6f,\"w_bf\":%.6f,"
+                          "\"sampled_moments\":%s,\"moment_mean\":%.6f,\"moment_mean_sq\":%.6f,"
+                          "\"variance\":%.6f,\"chebyshev\":%.6f,\"w_full\":%.6f,"
+                          "\"selected_weight\":%.6f,\"normalized_weight\":%.6f,"
+                          "\"signed_irradiance\":%s,\"reject_reason\":\"%s\"}",
+                          k, row.probeIndex, row.cell[0], row.cell[1], row.cell[2],
+                          row.valid ? "true" : "false",
+                          EngineJson::FloatArray3(row.offset[0], row.offset[1], row.offset[2]).c_str(),
+                          EngineJson::FloatArray3(row.worldPosition[0], row.worldPosition[1],
+                                                  row.worldPosition[2]).c_str(),
+                          row.dist, row.trilinear, row.wTri, row.backface, row.wBF,
+                          row.sampledMoments ? "true" : "false",
+                          row.momentMean, row.momentMeanSq, row.variance, row.chebyshev, row.wFull,
+                          row.selectedWeight, row.normalizedWeight,
+                          EngineJson::FloatArray3(row.signedIrradiance[0], row.signedIrradiance[1],
+                                                  row.signedIrradiance[2]).c_str(),
+                          reason);
+            out << buf;
+        }
+        out << "]}";
+        return Ok(request, out.str());
+    }
+
     return Fail(request, "UNKNOWN_CMD", "command is not registered");
 }

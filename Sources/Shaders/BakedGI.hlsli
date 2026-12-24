@@ -642,140 +642,198 @@ struct BakedGIReceiverEval
     uint   tier;
 };
 
-BakedGIReceiverEval SampleBakedGIReceiverFrom(uint litSrvIndex, float3 worldPos, float3 N, float3 V)
+struct BakedGICageMember
 {
-    BakedGIReceiverEval result = (BakedGIReceiverEval)0;
+    uint   probeIndex;
+    uint3  cell;
+    uint   valid;
+    uint   sampledMoments;
+    float3 worldPos;
+    float3 offset;
+    float  dist;
+    float  trilinear;
+    float  wTri;
+    float  backface;
+    float  wBF;
+    float2 moments;
+    float  variance;
+    float  chebyshev;
+    float  wFull;
+};
+
+struct BakedGICageFetch
+{
+    float3 biasedPos;
+    uint3  cell;
+    BakedGICageMember members[8];
+    float  sumTri;
+    float  sumBF;
+    float  sumFull;
+    uint   tier;
+    uint   visOn;
+};
+
+float3 BakedGIProbeOffset(uint flat)
+{
+    if (FrameCB.bakedGIProbeOffsetSRVIndex == BAKED_GI_OFFSET_NO_SRV)
+        return float3(0.0f, 0.0f, 0.0f);
+    StructuredBuffer<float4> offsets = ResourceDescriptorHeap[FrameCB.bakedGIProbeOffsetSRVIndex];
+    return offsets[flat].xyz;
+}
+
+// Shared cage fetch. Production lighting and the MCP weight dump both use
+// this so the eight rows cannot drift from SampleBakedGIProbeFrom.
+BakedGICageFetch BakedGIComputeCageFetch(float3 worldPos, float3 N, float3 V)
+{
+    BakedGICageFetch cage = (BakedGICageFetch)0;
     uint3  dims    = uint3(FrameCB.bakedGIDimX, FrameCB.bakedGIDimY, FrameCB.bakedGIDimZ);
     float3 gridMin = float3(FrameCB.bakedGIGridMinX, FrameCB.bakedGIGridMinY, FrameCB.bakedGIGridMinZ);
     float  spacing = FrameCB.bakedGISpacing;
 
-    // A/B toggle: 1 = step-3 weighted fetch, 0 = plain step-1 trilinear.
     const bool visOn = (FrameCB.bakedGIVisCheck != 0u);
+    cage.visOn = visOn ? 1u : 0u;
 
-    // Unified self-shadow bias (DDGI 2021, B = 0.3). The biased point also
-    // drives the trilinear cell lookup — up to ~0.23*D of cage drift, by
-    // design — but it does NOT drive the backface plane below, which is
-    // measured from the unpushed receiver. Do not merge the two again.
     float3 xq = visOn
         ? worldPos + (N * 0.2f + V * 0.8f) * (0.75f * spacing * 0.3f)
-        : worldPos; // A/B off: unbiased cage — exactly the step-1 fetch
+        : worldPos;
 
-    // Continuous cell coordinates; probes live on integer cells in [0, dim-1].
     float3 t = clamp((xq - gridMin) / spacing,
                      float3(0.0f, 0.0f, 0.0f), dims - 1.0f);
     int3   base = int3(min(floor(t), max(dims - 2.0f, float3(0.0f, 0.0f, 0.0f))));
     float3 f    = t - base;
 
-    result.biasedPos = xq;
-    result.cell = uint3(base);
-    [unroll]
-    for (uint pk = 0; pk < 8; ++pk)
-    {
-        int3 off = int3(pk & 1u, (pk >> 1u) & 1u, (pk >> 2u) & 1u);
-        result.probeIndex[pk] = BakedGIFlatten(base + off, dims);
-    }
+    cage.biasedPos = xq;
+    cage.cell = uint3(base);
 
-    StructuredBuffer<float4> lit  = ResourceDescriptorHeap[litSrvIndex];
     StructuredBuffer<uint>   meta = ResourceDescriptorHeap[FrameCB.bakedGIProbeMetaSRVIndex];
     StructuredBuffer<float2> vis  = ResourceDescriptorHeap[FrameCB.bakedGIProbeVisSRVIndex];
 
-    // Pass 1 — cage weights: validity * trilinear * backface * Chebyshev.
-    float wTri[8] = (float[8])0;
-    float wBF[8]  = (float[8])0;
-    float wFull[8] = (float[8])0;
     [unroll]
     for (uint k = 0; k < 8; ++k)
     {
         int3  off = int3(k & 1u, (k >> 1u) & 1u, (k >> 2u) & 1u);
         float3 w3 = lerp(float3(1.0f, 1.0f, 1.0f) - f, f, off);
         float w = w3.x * w3.y * w3.z;
-
+        uint3 cell = uint3(base + off);
         uint flat = BakedGIFlatten(base + off, dims);
+
+        BakedGICageMember m = (BakedGICageMember)0;
+        m.probeIndex = flat;
+        m.cell = cell;
+        m.trilinear = w;
+        m.offset = BakedGIProbeOffset(flat);
+        m.worldPos = BakedGIProbeWorldPos(flat, cell, gridMin, spacing,
+                                          FrameCB.bakedGIProbeOffsetSRVIndex);
+        m.dist = length(m.worldPos - xq);
+
         const uint metaWord = meta[flat];
-        if (!BakedGIProbeHasRuntimeData(metaWord))
-            continue;
-        wTri[k] = w;
+        m.valid = BakedGIProbeHasRuntimeData(metaWord) ? 1u : 0u;
+        if (m.valid != 0u)
+            m.wTri = w;
 
-        if (!visOn)
-            continue; // A/B off: plain step-1 fetch — wBF/wFull stay 0 -> tier 0
-
-        float3 p       = BakedGIProbeWorldPos(flat, uint3(base + off), gridMin, spacing,
-                                             FrameCB.bakedGIProbeOffsetSRVIndex);
-        float3 toProbe = p - xq;
-        float  dist    = length(toProbe);
-        if (dist < 1e-4f)
+        if (m.valid != 0u && visOn)
         {
-            wBF[k] = w;
-            wFull[k] = w;
-            continue;
+            float3 toProbe = m.worldPos - xq;
+            if (m.dist < 1e-4f)
+            {
+                m.backface = 1.0f;
+                m.wBF = w;
+                m.wFull = w;
+                m.chebyshev = 1.0f;
+            }
+            else
+            {
+                float3 dir = toProbe / m.dist;
+                // Backface origin: the UNPUSHED receiver. xq only keeps the
+                // Chebyshev distance off the cliff.
+                float3 toSurf = m.worldPos - worldPos;
+                float  dSurf  = length(toSurf);
+                m.backface = (dSurf < 1e-4f) ? 1.0f : saturate(dot(N, toSurf / dSurf));
+                m.wBF = w * m.backface;
+                if (m.backface > 0.0f)
+                {
+                    m.moments = BakedGISampleMoments(vis, flat, -dir);
+                    m.sampledMoments = 1u;
+                    m.variance = max(m.moments.y - m.moments.x * m.moments.x, 0.0f);
+                    m.chebyshev = BakedGIChebyshev(m.moments, m.dist);
+                    m.wFull = m.wBF * m.chebyshev;
+                }
+            }
         }
 
-        float3 dir = toProbe / dist;
-
-        // Backface origin: the UNPUSHED receiver. The question this weight
-        // answers is "is this cage member in front of the surface", and the
-        // surface is at worldPos; xq only exists to keep the Chebyshev
-        // distance off the cliff. Taken from xq, the test deleted the whole
-        // adjacent probe layer on any surface closer than the bias to it, and
-        // the renormalisation handed the receiver the light behind that
-        // surface. Measured on Sponza: the adjacent probe held 90.2% of the
-        // fetch weight with an unbiased read and 0% with this one.
-        float3 toSurf = p - worldPos;
-        float  dSurf  = length(toSurf);
-        float  back   = (dSurf < 1e-4f) ? 1.0f : saturate(dot(N, toSurf / dSurf));
-
-        wBF[k] = w * back;
-        if (back > 0.0f)
-        {
-            // Moment lookup: the map stores rays fired FROM the probe, so the
-            // occlusion test needs the probe->receiver direction — the NEGATION
-            // of dir (dir = receiver->probe, which the backface test above
-            // correctly uses as-is; simco50's DDGI does the same negation:
-            // GetDDGIProbeUV(..., -probeDirection, ...)). Sampling at +dir
-            // read the probe's FAR hemisphere (usually open sky, M1 = sky
-            // distance -> weight 1) so walled-off probes were never rejected —
-            // the Sponza intersection leak, capture-verified (ProbeGI2.rdc).
-            float2 m = BakedGISampleMoments(vis, flat, -dir);
-            wFull[k] = wBF[k] * BakedGIChebyshev(m, dist);
-        }
+        cage.members[k] = m;
+        cage.sumTri += m.wTri;
+        cage.sumBF += m.wBF;
+        cage.sumFull += m.wFull;
     }
 
-    // Tier selection: full -> backface-only -> plain validity-renormalized.
-    float sumFull = 0.0f, sumBF = 0.0f;
-    [unroll]
-    for (uint k1 = 0; k1 < 8; ++k1) { sumFull += wFull[k1]; sumBF += wBF[k1]; }
-    const uint tier = (sumFull > 1e-4f) ? 2u : ((sumBF > 1e-4f) ? 1u : 0u);
-    result.tier = tier;
+    cage.tier = (cage.sumFull > 1e-4f) ? 2u : ((cage.sumBF > 1e-4f) ? 1u : 0u);
+    return cage;
+}
 
-    // Pass 2 — blend SH coefficients with the selected tier's weights. The
-    // sky-ambient bins (option A) ride the SAME weights: each cage member
-    // contributes its per-bin visibility exactly where it contributes its
-    // bounce, so the ambient inherits the tier's leak gating by construction.
+float BakedGICageSelectedWeight(BakedGICageFetch cage, uint k)
+{
+    if (cage.tier == 2u)
+        return cage.members[k].wFull;
+    if (cage.tier == 1u)
+        return cage.members[k].wBF;
+    return cage.members[k].wTri;
+}
+
+bool BakedGIAmbientOn()
+{
+    return (FrameCB.bakedGIVisBinsSRVIndex != 0xFFFFFFFFu) &&
+           (FrameCB.bakedGIAmbientMatrixSRVIndex != 0xFFFFFFFFu);
+}
+
+float3 BakedGIEvalProbeIrradianceAtN(uint litSrvIndex, uint flat, float basis[9])
+{
+    StructuredBuffer<float4> lit = ResourceDescriptorHeap[litSrvIndex];
+    float3 E = float3(0.0f, 0.0f, 0.0f);
+    [unroll]
+    for (uint lm = 0; lm < 9; ++lm)
+        E += lit[flat * 9u + lm].rgb * basis[lm];
+
+    if (!BakedGIAmbientOn())
+        return E;
+
+    StructuredBuffer<float> visBins = ResourceDescriptorHeap[FrameCB.bakedGIVisBinsSRVIndex];
+    StructuredBuffer<float4> skyMatrix = ResourceDescriptorHeap[FrameCB.bakedGIAmbientMatrixSRVIndex];
+    [unroll]
+    for (uint b = 0u; b < BAKED_GI_DIRECTIONS; ++b)
+    {
+        const float v = visBins[flat * 16u + b];
+        if (v <= 0.0f)
+            continue;
+        [unroll]
+        for (uint alm = 0; alm < 9; ++alm)
+            E += skyMatrix[b * 9u + alm].rgb * v * basis[alm];
+    }
+    return E;
+}
+
+float3 BakedGIBlendCageFetch(uint litSrvIndex, BakedGICageFetch cage, float3 N,
+                             out float wsum, out float3 unclamped)
+{
+    StructuredBuffer<float4> lit = ResourceDescriptorHeap[litSrvIndex];
     float3 coef[9] = (float3[9])0;
-    float  wsum = 0.0f;
-    // Ambient inputs, declared before the uniform branch so every lane of the
-    // wave agrees they exist. The ambient is UNCONDITIONAL (2026-11-06: the
-    // mode toggle is gone) — the gate is DATA PRESENCE alone: both SRVs
-    // non-sentinel (bins resident and the first fold wrote the matrix). The
-    // sentinels are per-frame constants, so the branch never diverges.
-    const bool ambientOn = (FrameCB.bakedGIVisBinsSRVIndex != 0xFFFFFFFFu) &&
-                           (FrameCB.bakedGIAmbientMatrixSRVIndex != 0xFFFFFFFFu);
+    wsum = 0.0f;
+    unclamped = float3(0.0f, 0.0f, 0.0f);
+    const bool ambientOn = BakedGIAmbientOn();
     float vblend[BAKED_GI_DIRECTIONS] = (float[BAKED_GI_DIRECTIONS])0;
+
     [unroll]
     for (uint k2 = 0; k2 < 8; ++k2)
     {
-        float w = (tier == 2u) ? wFull[k2] : ((tier == 1u) ? wBF[k2] : wTri[k2]);
+        float w = BakedGICageSelectedWeight(cage, k2);
         if (w <= 0.0f)
             continue;
-        int3 off = int3(k2 & 1u, (k2 >> 1u) & 1u, (k2 >> 2u) & 1u);
-        uint flat = BakedGIFlatten(base + off, dims);
+        uint flat = cage.members[k2].probeIndex;
         [unroll]
         for (uint lm = 0; lm < 9; ++lm)
             coef[lm] += lit[flat * 9u + lm].rgb * w;
         if (ambientOn)
         {
-            // SB_BakedGISkyVisBins (the visibility bake writes it; the fold's
-            // BakedGI.cpp end-of-bake transition leaves it in PIXEL|NON_PIXEL).
             StructuredBuffer<float> visBins = ResourceDescriptorHeap[FrameCB.bakedGIVisBinsSRVIndex];
             [unroll]
             for (uint b = 0u; b < BAKED_GI_DIRECTIONS; ++b)
@@ -785,24 +843,10 @@ BakedGIReceiverEval SampleBakedGIReceiverFrom(uint litSrvIndex, float3 worldPos,
     }
 
     if (wsum < 1e-6f)
-    {
-        result.irradiance = float3(0.0f, 0.0f, 0.0f);
-        return result;
-    }
+        return float3(0.0f, 0.0f, 0.0f);
 
-    // Occluded direct sky (option A): fold the blended per-bin visibility
-    // through the fold's ambient matrix, ONCE, before the shared /wsum
-    // normalization. Linearity: blending V per bin then folding once equals
-    // folding per member and blending — and when every cage member holds the
-    // SAME bins, vblend = V * wsum, so the added term is exactly the old
-    // fold-V output for that V. A walled-off member now contributes neither
-    // its bounce nor its sky.
     if (ambientOn)
     {
-        // SB_SkyAmbientMatrix — the sky pass writes this after the SH9
-        // projection and leaves it in PIXEL|NON_PIXEL. Grep note: the fetch
-        // reaches it through FrameCB.bakedGIAmbientMatrixSRVIndex, not the
-        // buffer name.
         StructuredBuffer<float4> skyMatrix = ResourceDescriptorHeap[FrameCB.bakedGIAmbientMatrixSRVIndex];
         [unroll]
         for (uint ab = 0u; ab < BAKED_GI_DIRECTIONS; ++ab)
@@ -815,8 +859,6 @@ BakedGIReceiverEval SampleBakedGIReceiverFrom(uint litSrvIndex, float3 worldPos,
         }
     }
 
-    // Evaluate directional irradiance at N (lit coefficients use the same
-    // plain-SH convention as the sky SH9 buffer).
     float basis[9];
     EvalSH9Basis(N, basis);
     float3 E = float3(0.0f, 0.0f, 0.0f);
@@ -826,8 +868,84 @@ BakedGIReceiverEval SampleBakedGIReceiverFrom(uint litSrvIndex, float3 worldPos,
         coef[lm2] /= wsum;
         E += coef[lm2] * basis[lm2];
     }
-    result.irradiance = max(E, 0.0f.xxx);
+    unclamped = E;
+    return max(E, 0.0f.xxx);
+}
+
+BakedGIReceiverEval SampleBakedGIReceiverFrom(uint litSrvIndex, float3 worldPos, float3 N, float3 V)
+{
+    BakedGIReceiverEval result = (BakedGIReceiverEval)0;
+    BakedGICageFetch cage = BakedGIComputeCageFetch(worldPos, N, V);
+    result.biasedPos = cage.biasedPos;
+    result.cell = cage.cell;
+    result.tier = cage.tier;
+    [unroll]
+    for (uint pk = 0; pk < 8; ++pk)
+        result.probeIndex[pk] = cage.members[pk].probeIndex;
+
+    float wsum = 0.0f;
+    float3 unclamped = float3(0.0f, 0.0f, 0.0f);
+    result.irradiance = BakedGIBlendCageFetch(litSrvIndex, cage, N, wsum, unclamped);
     return result;
+}
+
+BakedGIReceiverWeightsRecord SampleBakedGIReceiverWeightsFrom(uint litSrvIndex, float3 worldPos,
+                                                              float3 N, float3 V)
+{
+    BakedGIReceiverWeightsRecord rec = (BakedGIReceiverWeightsRecord)0;
+    BakedGICageFetch cage = BakedGIComputeCageFetch(worldPos, N, V);
+    rec.biasedPos = cage.biasedPos;
+    rec.cellX = cage.cell.x;
+    rec.cellY = cage.cell.y;
+    rec.cellZ = cage.cell.z;
+    rec.tier = cage.tier;
+    rec.visCheck = cage.visOn;
+    rec.sumTri = cage.sumTri;
+    rec.sumBF = cage.sumBF;
+    rec.sumFull = cage.sumFull;
+
+    float wsum = 0.0f;
+    float3 unclamped = float3(0.0f, 0.0f, 0.0f);
+    rec.irradiance = BakedGIBlendCageFetch(litSrvIndex, cage, N, wsum, unclamped);
+    rec.wsum = wsum;
+    rec.irradianceUnclamped = unclamped;
+    rec.irradianceLum = max(dot(rec.irradiance, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f);
+
+    float basis[9];
+    EvalSH9Basis(N, basis);
+    [unroll]
+    for (uint k = 0; k < 8; ++k)
+    {
+        BakedGICageMember m = cage.members[k];
+        BakedGIReceiverWeightRow row = (BakedGIReceiverWeightRow)0;
+        row.probeIndex = m.probeIndex;
+        row.cellX = m.cell.x;
+        row.cellY = m.cell.y;
+        row.cellZ = m.cell.z;
+        row.valid = m.valid;
+        row.sampledMoments = m.sampledMoments;
+        row.worldPos = m.worldPos;
+        row.dist = m.dist;
+        row.offset = m.offset;
+        row.trilinear = m.trilinear;
+        row.wTri = m.wTri;
+        row.backface = m.backface;
+        row.wBF = m.wBF;
+        row.momentMean = m.moments.x;
+        row.momentMeanSq = m.moments.y;
+        row.variance = m.variance;
+        row.chebyshev = m.chebyshev;
+        row.wFull = m.wFull;
+        row.selectedWeight = BakedGICageSelectedWeight(cage, k);
+        row.normalizedWeight = (wsum > 1e-6f) ? (row.selectedWeight / wsum) : 0.0f;
+        if (row.normalizedWeight > 0.0f)
+        {
+            row.signedIrradiance = BakedGIEvalProbeIrradianceAtN(litSrvIndex, m.probeIndex, basis)
+                * row.normalizedWeight;
+        }
+        rec.rows[k] = row;
+    }
+    return rec;
 }
 
 float3 SampleBakedGIProbeFrom(uint litSrvIndex, float3 worldPos, float3 N, float3 V)

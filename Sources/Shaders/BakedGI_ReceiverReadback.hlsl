@@ -39,3 +39,16 @@ void ReceiverCS(uint3 dispatchThreadID : SV_DispatchThreadID)
     rec.irradianceLum = max(dot(eval.irradiance, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f);
     outRec[0] = rec;
 }
+
+[numthreads(1, 1, 1)]
+void ReceiverWeightsCS(uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    RWStructuredBuffer<BakedGIReceiverWeightsRecord> outRec = ResourceDescriptorHeap[Params.outUAVIdx];
+
+    const float3 worldPos = float3(Params.posX, Params.posY, Params.posZ);
+    const float3 N = normalize(float3(Params.nX, Params.nY, Params.nZ));
+    const float3 V = normalize(float3(Params.vX, Params.vY, Params.vZ));
+
+    outRec[0] = SampleBakedGIReceiverWeightsFrom(
+        FrameCB.bakedGIProbeSRVIndex, worldPos, N, V);
+}

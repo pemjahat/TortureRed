@@ -92,6 +92,17 @@ def get_gi_receiver() -> dict:
     """
     return _call("get_gi_receiver")
 
+
+@mcp.tool()
+def get_gi_receiver_weights() -> dict:
+    """Return the picked receiver's eight cage rows from the production baked-GI fetch.
+
+    Requires a Shift+left-click pick in the engine. Includes rejected members,
+    displaced probe positions, trilinear and backface factors, sampled moments,
+    Chebyshev, selected-tier weights, and signed RGB contributions.
+    """
+    return _call("get_gi_receiver_weights")
+
 #step 3: run mcp server - hand over to SDK
 if __name__ == "__main__":
     mcp.run(transport="stdio")
