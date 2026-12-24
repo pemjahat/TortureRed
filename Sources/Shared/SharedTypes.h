@@ -387,35 +387,10 @@ struct FrameConstants {
     uint bakedGIEfbTermBaseSRVIndex; // transport table of term 1 (R^0)
     uint bakedGIEfbDir;              // 0..15 = that direction alone; else fold all 16
 
-    // Cage Trace (bakedGIDebugView == 9) gather-ray OVERRIDE.
-    //
-    // By itself the view derives its ray from the records: the largest carried
-    // feedback among the rays the feedback DOMINATES, inside the record group the
-    // dump wrote. That derivation is a ranking, and a ranking is the wrong tool when
-    // the ray being hunted is not the brightest one. This field lets the UI name the
-    // ray instead.
-    //
-    // 0..BakedGI::kDebugGatherRays-1 = draw that gather-ray RECORD INDEX of the
-    // dumped record group (bakedGIRayDebugDir). BakedGI::kNoRayPick (0xFFFFFFFF) =
-    // no override: the shader keeps its own argmax. A ray index may be 0, so 0
-    // cannot mean "none". This is a RECORD index, not a source gather-ray index: the
-    // debug pass replays BakedGI::kBakeGatherRays rays and keeps kDebugGatherRays
-    // records.
-    //
-    // The pool the UI enumerates is built on the CPU from the dump's own
-    // readback and holds exactly the rays where the feedback term beats the
-    // direct term at the hit — "direct < Efb", the same rule the shader's argmax
-    // applies (BakedGI::GetRayCandidates, BakedGI::LogRayDebugReadout step 2c).
-    //
-    // A FORCED index skips that dominance test in the shader. The user picked the
-    // ray out of a list that already passed it, so repeating the test could only
-    // disagree on the last bit of a luminance and silently draw nothing. The
-    // regime is reported in the colour instead: WHITE probe->hit segment = the
-    // feedback dominates at that hit, MAGENTA = it does not, which is what an
-    // override out of another dump's pool (the probe, the source or the bin changed
-    // since the dump) looks like.
-    //
-    // Appended last on purpose: every earlier offset is unchanged.
+    // Retired Cage Trace gather-ray override. The view now reads the stored
+    // pick (bakedGIPickPosition/Normal/View). The field stays because
+    // FrameConstants is append-only. Application still publishes
+    // BakedGI::kNoRayPick.
     uint bakedGIRayDebugRay;
 
     // The REAL sun, for the Ray Fan's DeltaDirections channel (debug view 7,
@@ -589,6 +564,21 @@ struct FrameConstants {
     // face neighbour differs by at least this factor is painted red.
     // APPENDED: 1236, sizeof 1240.
     float bakedGIIrradianceGapRatio;
+
+    // Cage Trace (bakedGIDebugView == 9) receiver. The stored Shift+click
+    // pick: world position, shading normal, and the pick-time view direction
+    // the production fetch uses for the DDGI self-shadow bias. The shader
+    // early-outs when bakedGIPickPosition.w is 0.
+    //
+    // Appended last. The float at 1236 leaves the struct 8 bytes short of a
+    // 16-byte boundary, so two pads put the float4s on 1248. Measured on
+    // both sides: pads 1240 and 1244, position 1248, normal 1264, view 1280,
+    // sizeof 1296.
+    uint   bakedGIPickPad0;            // 1240
+    uint   bakedGIPickPad1;            // 1244
+    float4 bakedGIPickPosition;        // 1248: xyz world, w = 1 if a pick is stored
+    float4 bakedGIPickNormal;          // 1264: xyz shading normal
+    float4 bakedGIPickView;            // 1280: xyz pick-time view direction
 };
 
 // Root constants (compute slot 12 / b2) for the BakedGI bake dispatches.

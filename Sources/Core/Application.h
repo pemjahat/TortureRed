@@ -144,16 +144,9 @@ private:
                                          // C++ spellings of 7 and 8.
     float m_BakedGIRayDebugLength  = 8.0f; // Ray Fan ray length cap, in probe spacings (channels 0..6, and the
                                            // open VHit Ray segment of channel 8)
-    int   m_BakedGIRayDebugRay     = -1;   // Cage Trace (view 9) gather-ray OVERRIDE: -1 = the shader's own
-                                         // argmax (largest feedback-dominated ray), else the RECORD INDEX
-                                         // (0..63) of the ray to trace, picked out of the pool the dump
-                                         // built — the rays where direct < Efb (BakedGI::GetRayCandidates).
-                                         // The combo's rows are that pool, so the pick is always a ray the
-                                         // rule admits. It survives a dump on purpose: the index is
-                                         // per-record-group, so it keeps tracking one ray while the probe
-                                         // changes. A pick that the current dump's pool does not contain is
-                                         // drawn in magenta and reported in the panel.
-                                         // BakedGI::kNoRayPick is the published spelling of -1.
+    int   m_BakedGIRayDebugRay     = -1;   // Unused by Cage Trace. Kept so FillRayDebugConstants can
+                                         // still publish bakedGIRayDebugRay; the field stays because
+                                         // FrameConstants is append-only.
     int   m_BakedGISunState     = 0;     // The first of the two hour states the fold
                                          // interpolates (BakedGI::SunHourBlend::i0).
                                          // Refreshed each frame by

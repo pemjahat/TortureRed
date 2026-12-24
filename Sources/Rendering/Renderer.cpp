@@ -1405,9 +1405,10 @@ void Renderer::DrawBakedGIProbeDebug(Model* model, const FrameConstants& frame, 
         // sky, 6 lit sun, 8 Efb contribution, 11 Chebyshev visibility), per-
         // direction instances for the one per-direction ray view (7 ray fan,
         // one thin box per gather ray of the displayed record) and a fixed
-        // thin-box set for the Cage Trace (9), which draws one probe's trace
-        // chain. Views 3 and 4 draw nothing: their indexes are skipped, and
-        // the shader early-outs on both, so a stale value draws nothing.
+        // thin-box set for the Cage Trace (9), which draws the production
+        // receiver cage at the stored pick. Views 3 and 4 draw nothing: their
+        // indexes are skipped, and the shader early-outs on both, so a stale
+        // value draws nothing.
         uint32_t vertsPerInstance = 36;
         uint32_t instanceCount    = m_BakedGI.GetProbeCount();
         if (view == 2u || view == 5u || view == 6u || view == 8u || view == 11u)
@@ -1464,24 +1465,18 @@ void Renderer::DrawBakedGIProbeDebug(Model* model, const FrameConstants& frame, 
         }
         if (view == 9u)
         {
-            // Cage Trace. ONE probe, and the shader derives the whole chain from
-            // the dump: the record group ON SCREEN (bakedGIRayDebugDir),
-            // that group's largest feedback-dominated ray, the 8-corner cage the
-            // bake gathered at that ray's hit point, and the cell wireframe. The
-            // group is 0 for the SUN source and the displayed bin index for the SKY
-            // source, so the view needs no source-specific branch here: it follows
-            // the records. The geometry is a fixed set of thin boxes, so the count is
-            // the constant X: BakedGI::kCageInstances owns it and
-            // BAKED_GI_CAGE_INSTANCES (BakedGI_Debug.hlsl) mirrors it.
+            // Cage Trace. The stored pick, and the production receiver cage
+            // BakedGIComputeCageFetch evaluates there. The geometry is a fixed
+            // set of thin boxes, so the count is the constant
+            // BakedGI::kCageInstances; BAKED_GI_CAGE_INSTANCES
+            // (BakedGI_Debug.hlsl) mirrors it.
             //
-            // Two hard prerequisites. The ray records, which exist only after a
-            // dump — without one there is no traced ray. And the baked octahedral
-            // depth moments the Chebyshev weight reads: the shader reads the same
-            // SRV index the runtime fetch reads, so IsValid (which is what gates
-            // that index in Application) is the right test.
-            if (!m_BakedGI.IsValid() || !m_BakedGI.HasRayDebugBuffer())
+            // Two hard prerequisites. A stored pick — without one there is no
+            // receiver. And a live bake: the shader reads the same meta, vis,
+            // and offset SRVs the runtime fetch reads, so IsValid (already
+            // checked at the top of this function) is the right test.
+            if (!m_Picking.HasSurface())
                 return;
-            m_BakedGI.TransitionRayDebugForRead(cmdList);
             instanceCount = BakedGI::kCageInstances;
         }
         if (view == 13u)

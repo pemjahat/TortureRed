@@ -121,7 +121,12 @@ static_assert(offsetof(FrameConstants, bakedGIActiveProbeSRVIndex) == 1224, "act
 static_assert(offsetof(FrameConstants, bakedGIActiveProbeCount)    == 1228, "active probe count moved");
 static_assert(offsetof(FrameConstants, skyMatrixUAVIdx)            == 1232, "sky matrix UAV moved");
 static_assert(offsetof(FrameConstants, bakedGIIrradianceGapRatio)  == 1236, "irradiance-gap ratio moved");
-static_assert(sizeof(FrameConstants)                           == 1240, "FrameConstants size changed");
+static_assert(offsetof(FrameConstants, bakedGIPickPad0)            == 1240, "pick pad 0 moved");
+static_assert(offsetof(FrameConstants, bakedGIPickPad1)            == 1244, "pick pad 1 moved");
+static_assert(offsetof(FrameConstants, bakedGIPickPosition)        == 1248, "pick position moved");
+static_assert(offsetof(FrameConstants, bakedGIPickNormal)          == 1264, "pick normal moved");
+static_assert(offsetof(FrameConstants, bakedGIPickView)            == 1280, "pick view moved");
+static_assert(sizeof(FrameConstants)                           == 1296, "FrameConstants size changed");
 // The retired SH9 sky-visibility SRV index. The FIELD is permanently inert
 // (the V views that read it are gone; FrameConstants is append-only), and the
 // assert keeps the offset stable for the fields after it. Measured with dxc:
@@ -1505,9 +1510,9 @@ bool BakedGI::RecordRayDebug(ID3D12Device* device, ID3D12GraphicsCommandList* cm
     // a re-bake that flips the verdict at the SAME index.
     m_RayDebugValidProbe = UINT32_MAX;
 
-    // The Cage Trace pool describes the OLD records. Clear it here, not in the
+    // The dump's feedback-ray pool describes the OLD records. Clear it here, not in the
     // readout: a dump whose readout never runs — no readback, or a failed Map —
-    // must leave an EMPTY pool, so the UI cannot offer a ray index that belongs
+    // must leave an EMPTY pool, so a later readout cannot offer a ray index that belongs
     // to a buffer that is not resident.
     for (auto& list : m_RayCandidates)
         list.clear();
@@ -1769,9 +1774,8 @@ void BakedGI::LogRayDebugReadout() const
     // --- COMPACT READOUT (2026-11-10): one DC line per dumped record + the
     // self-check verdict. The verbose evidence tables (the per-ray ranking,
     // the direction shares, the hit-surface census, the VHit ray rows) are
-    // gone from the CONSOLE only — the readback buffer, the Ray Fan and the
-    // Cage Trace still carry the full data, and the m_RayCandidates build
-    // below still runs. ---
+    // gone from the CONSOLE only — the readback buffer and the Ray Fan still
+    // carry the full data, and the m_RayCandidates build below still runs. ---
     const bool     skySource = (m_RayDebugSource == RayDebugSource::Sky);
     const bool     sunTable  = !skySource && m_SunResponseValid;
     const uint32_t focusDir  = skySource ? m_RayDebugSkyDirection : 0u;
@@ -1860,9 +1864,9 @@ void BakedGI::LogRayDebugReadout() const
         std::cout << "  dcLum " << row.lum << std::endl;
     }
 
-    // --- Step 2c: the Cage Trace pool — the CPU side of the ray picker (view
-    // 9). One entry for each shaded ray whose feedback term beats its direct term
-    // at the hit ("direct < Efb"). ---
+    // --- Step 2c: feedback-dominated gather rays of the dump. One entry for
+    // each shaded ray whose feedback term beats its direct term at the hit
+    // ("direct < Efb"). Cage Trace no longer reads this pool. ---
     //
     // The pool is built for EVERY group, and a SKY dump fills every group, so all
     // sixteen bins have a filled pool. A SUN dump writes group 0 only, so groups

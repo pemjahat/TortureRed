@@ -171,8 +171,8 @@ public:
 
     // ---- Cage Trace (bakedGIDebugView == 9) ----
     // The view's geometry is a FIXED set of thin boxes, so the instance count is
-    // a constant: 1 probe->hit segment + 8 hit->cage-probe segments + 8 cage
-    // markers + 2 endpoint markers (probe, hit) + 12 cell edges. Must match
+    // a constant: 1 pick->biased segment + 8 biased->cage-probe segments + 8 cage
+    // markers + 2 endpoint markers (pick, biased) + 12 cell edges. Must match
     // BAKED_GI_CAGE_INSTANCES (BakedGI_Debug.hlsl, which owns the layout).
     static constexpr uint32_t kCageInstances = 31u;
     // Vertices for each instance: kCubeTris in BakedGI_Debug.hlsl (12 triangles).
@@ -611,7 +611,7 @@ public:
     // The hour state the last SUN dump replayed. Read by the labels so a label can
     // not name a state the records were not traced from.
     uint32_t          GetRayDebugSunState() const { return m_RayDebugSunState; }
-    // The record GROUP the fan, the labels and the Cage Trace must read: the
+    // The record GROUP the fan and the labels must read: the
     // DISPLAYED bin group for a SKY dump, group 0 for a SUN dump (the sun table
     // holds one record for each probe, so the dump writes one group).
     // kRayDebugNoDir when nothing is recorded, and the shader's direction guard
@@ -635,19 +635,15 @@ public:
     // to a shader-read state before the fan draws. Call this before that draw.
     void              TransitionRayDebugForRead(ID3D12GraphicsCommandList* cmdList);
 
-    // ---- Cage Trace gather-ray picker (bakedGIDebugView == 9) ----
+    // ---- Ray-debug feedback-dominated gather rays ----
     //
     // ONE entry for each gather ray of a direction whose DIRECT term loses to the
-    // feedback at its hit — "direct < Efb". That set IS the pool the view's ray is
-    // chosen from, and this list is what the UI combo enumerates and publishes
-    // into FrameConstants::bakedGIRayDebugRay. Entry 0 of the score ranking is
-    // also what the shader picks on its own.
+    // feedback at its hit — "direct < Efb". Built from the dump readback for
+    // LogRayDebugReadout step 2c. Cage Trace no longer reads this pool.
     //
     // It exists on the CPU at all because a dump already copies the records to a
-    // readback buffer, so the numbers the combo shows are the trace's own numbers
-    // rather than a second, drifting computation. Nothing here is recomputed for
-    // the picture: the shader reads the records straight from its SRV, and a
-    // disagreement between the two would be a defect, not a rounding.
+    // readback buffer, so the readout numbers are the dump's own numbers rather
+    // than a second, drifting computation.
     //
     // Its entries are read from the records of ONE group: the sun table's group 0
     // for a SUN dump, and the displayed fibonacci bin's own group for a SKY dump

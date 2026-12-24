@@ -93,49 +93,32 @@
 //                      failure. Selection and the term->index mapping are the
 //                      app's (Application's "Iteration" combo).
 //
-//   9 Cage Trace    — the Efb borrow drawn as geometry, for ONE probe
-//                      (bakedGIRayDebugProbe). Given that probe it DERIVES the
-//                      whole chain, in this order:
-//                        1. the delta record the dump replayed
-//                           (FrameConstants::bakedGIRayDebugDir, the same group
-//                           the Ray Fan draws);
-//                        2. of that record's 64 gather rays, the one ray with
-//                           the largest CARRIED FEEDBACK among the rays the
-//                           feedback DOMINATES (a shaded ray whose Efb term
-//                           exceeds its NdotD*Vhit term) — the diagnostic found
-//                           is that such a ray's radiance was gathered from a
-//                           different cell than the one its own hit point
-//                           addresses. A ranking cannot reach a ray that is
-//                           merely NOT the brightest, so
-//                           FrameConstants::bakedGIRayDebugRay lets the UI name
-//                           the ray instead: its pool is the same dominance rule,
-//                           enumerated on the CPU from the dump's readback
-//                           (BakedGI::GetRayCandidates). A named ray is drawn as
-//                           it is — WHITE segment = it is in that pool, MAGENTA
-//                           = it is not (a sun move since the dump);
-//                        3. a line from the probe to that ray's hit point, and
-//                           the 8 trilinear cage probes the bake's feedback
-//                           gather actually sampled there (BakedGI_Bake.hlsl:58-
-//                           118 replayed verbatim), each coloured by its own
-//                           share of the gather: GREEN = the largest share,
-//                           AMBER = the middle, RED = the smallest or a member
-//                           the backface test culled (share 0);
-//                        4. the trilinear CELL of the pushed read point as a
-//                           thin wireframe, because the read point is
-//                           worldPos + n*0.1*spacing (:65) and that push can
-//                           cross the cell plane and reweight the cell. It
-//                           does NOT cull a face: the backface plane is
-//                           measured from the hit, not from the pushed point.
+//   9 Cage Trace    — the production receiver cage at the stored pick.
+//                      Shift+click stores world position, shading normal, and
+//                      the pick-time view direction. This view evaluates
+//                      BakedGIComputeCageFetch at that surface — the same
+//                      function SampleBakedGIProbeFrom uses — and draws:
+//                        1. a white segment from the unpushed pick to the
+//                           DDGI self-shadow biased point;
+//                        2. the 8 cage probes of that biased cell, each
+//                           coloured by its share of the SELECTED tier
+//                           (Chebyshev, backface, or trilinear): GREEN =
+//                           the largest share, AMBER = the middle, RED =
+//                           the smallest or a member the selected tier
+//                           rejected (share 0);
+//                        3. the trilinear CELL of the biased point as a
+//                           thin wireframe. The gap between the pick and
+//                           that box is the self-shadow bias.
+//                      No dump and no Ray Debug Probe. The view early-outs
+//                      when no pick is stored.
 //                      X-RAY: this view skips the pixel shader's depth test. A
 //                      wiring trace is only legible if the cage is visible, and
-//                      the cage probes sit around, behind and inside the very
-//                      surface the ray hit. Every other view keeps its test.
+//                      the cage probes sit around, behind and inside the picked
+//                      surface. Every other view keeps its test.
 //                      The ramp is normalised by the LARGEST share among the 8,
-//                      not by 1.0: a collapsed cage (wsum 0.039, one member
-//                      carrying 0.93) must still read green-to-red, and an
-//                      absolute ramp would paint all eight dark red and say
-//                      nothing. The absolute level is a readout number, not a
-//                      colour — see BakedGI::LogRayDebugReadout.
+//                      not by 1.0: a collapsed cage must still read
+//                      green-to-red, and an absolute ramp would paint all eight
+//                      dark red and say nothing.
 //  11 Chebyshev Visibility — the depth-moment maps as one UV sphere per
 //                      probe, sampled per sphere point through the runtime
 //                      fetch's OWN BakedGISampleMoments (the exact manual
@@ -477,20 +460,20 @@ float BakedGISunWeightMax()
 
 // ---------------------------------------------------------------------------
 // Cage Trace (mode 9). Instance layout, 36 verts (kCubeTris) each:
-//    0        the probe -> hit-point segment, the winning gather ray
-//    1..8     the hit point -> cage probe k segment, one for each corner
+//    0        the pick -> biased-point segment, the DDGI self-shadow bias
+//    1..8     the biased point -> cage probe k segment, one for each corner
 //    9..16    a marker cube at cage probe k, the same ramp colour
-//    17       a marker cube at the probe
-//    18       a marker cube at the hit point
-//    19..30   the 12 edges of the trilinear cell of the pushed read point
+//    17       a marker cube at the unpushed pick
+//    18       a marker cube at the biased point
+//    19..30   the 12 edges of the trilinear cell of the biased point
 // The count is published to the renderer through the ONE constant below, so the
 // draw call cannot disagree with the geometry.
 // ---------------------------------------------------------------------------
-#define BAKED_GI_CAGE_SEG_PROBE    0u
+#define BAKED_GI_CAGE_SEG_BIAS     0u
 #define BAKED_GI_CAGE_SEG_BASE     1u   // 1 .. 8
 #define BAKED_GI_CAGE_MARK_BASE    9u   // 9 .. 16
-#define BAKED_GI_CAGE_MARK_PROBE  17u
-#define BAKED_GI_CAGE_MARK_HIT    18u
+#define BAKED_GI_CAGE_MARK_PICK   17u
+#define BAKED_GI_CAGE_MARK_BIAS   18u
 #define BAKED_GI_CAGE_EDGE_BASE   19u   // 19 .. 30
 #define BAKED_GI_CAGE_INSTANCES   31u
 
@@ -524,186 +507,6 @@ float3 CageShareColor(float t)
     t = saturate(t);
     return (t < 0.5f) ? lerp(red, amber, t * 2.0f)
                       : lerp(amber, green, (t - 0.5f) * 2.0f);
-}
-
-// The probe -> hit segment of a HAND-PICKED ray whose hit is NOT in the picker's
-// pool: "direct < Efb" fails at that hit, so the cage below it is not the borrow
-// the view exists to show. That happens when the sun moved after the dump and
-// the chosen ray index now belongs to a different direction's fan — the index
-// stays legal, the meaning does not, and a colour is the only way to say so
-// without a second pick. MAGENTA: no other element of this view uses it (green /
-// amber / red are the cage shares, white / cyan the two endpoints, grey the
-// cell wireframe).
-static const float3 kCagePickOutsidePool = float3(0.870f, 0.180f, 0.870f);
-
-// The winning gather ray of one direction: the shaded ray with the largest
-// carried feedback among the rays the feedback DOMINATES.
-//
-// SCORE = luminance(diffAlbedo * Efb). The bake's band-0 coefficient is a
-// constant times the ray's radiance (all 64 rays share the solid angle
-// 4*PI/64), so ranking by carried radiance IS ranking by contribution to the
-// stored response — and the albedo must stay inside the product: a ray onto a
-// dark or blue surface carries a large Efb and contributes almost nothing.
-//
-// The DOMINANCE test (Efb > NdotD*Vhit at the hit) is the mean "Direct vs Efb"
-// regime the Ray Fan's channel 6 paints red, and it is the same rule the app's
-// CPU pool applies (BakedGI::LogRayDebugReadout step 2c), so the combo lists
-// exactly the rays this argmax ranks. The strict "direct == 0" set is its
-// subset (Efb > 0 implies Efb > direct there), so this rule covers both readings.
-//
-// forcedRay is FrameConstants::bakedGIRayDebugRay: a ray index the UI named, or
-// >= BAKED_GI_RAYFAN_RAYS for "no override". A FORCED ray is taken as it is —
-// the dominance test is NOT repeated. The user picked it out of a list that had
-// already passed the test, and repeating it could only disagree on the last bit
-// of a luminance and silently draw nothing, which reads as a bug. Whether the
-// forced ray is in the pool is reported by `isBorrow` at the call site instead.
-struct CageRay
-{
-    bool   found;
-    bool   isBorrow;    // Efb > NdotD*Vhit at the hit: the ray is inside the picker's pool
-    uint   ray;
-    float3 hitPos;
-    float3 hitNormal;
-    float  albedoLum;
-    float  efbLum;      // = the score
-    float  directLum;
-};
-
-CageRay FindCageRay(StructuredBuffer<float4> dbg, uint dir, uint forcedRay)
-{
-    const float3 kLum = float3(0.2126f, 0.7152f, 0.0722f);
-
-    CageRay best;
-    best.found = false;
-    best.isBorrow = false;
-    best.ray = 0u;
-    best.hitPos = float3(0.0f, 0.0f, 0.0f);
-    best.hitNormal = float3(0.0f, 0.0f, 1.0f);
-    best.albedoLum = 0.0f;
-    best.efbLum = -1.0f;
-    best.directLum = 0.0f;
-
-    // One ray when the UI named one, all 64 when it did not. The forced range is
-    // a half-open [r, r+1). A FORCED index out of range is rejected at the call
-    // site (it early-outs), so this cannot read past the direction's records.
-    const bool forced = (forcedRay < BAKED_GI_RAYFAN_RAYS);
-    const uint first  = forced ? forcedRay : 0u;
-    const uint last   = forced ? (forcedRay + 1u) : BAKED_GI_RAYFAN_RAYS;
-
-    [loop]
-    for (uint r = first; r < last; ++r)
-    {
-        const uint b = (dir * BAKED_GI_RAYFAN_RAYS + r) * BAKED_GI_RAYFAN_REC_F4;
-        const float4 rec1 = dbg[b + 1u]; // (diffAlbedo.rgb, NdotD)
-        const float4 rec2 = dbg[b + 2u]; // (L.rgb, Vhit)
-        const float4 rec3 = dbg[b + 3u]; // (Efb.rgb, status)
-        const float4 rec4 = dbg[b + 4u]; // (hit normal.xyz, instance)
-        const float4 rec5 = dbg[b + 5u]; // (hit world pos.xyz, primitive)
-
-        // Status: 0 = sky miss, 1 = backface reject, 2 = shaded. Only a shaded
-        // ray has an L and an Efb to compare. rec3.w is packed, so decode first.
-        if (abs(BakedGIRayRecStatus(rec3.w) - 2.0f) > 0.5f)
-            continue;
-
-        const float directLum = dot(rec1.rgb * (rec1.w * rec2.w), kLum);
-        const float efbLum    = dot(rec1.rgb * rec3.rgb, kLum);
-        const bool  borrow    = (efbLum > directLum);
-
-        // The pool filter, auto path only. See this function's header.
-        if (!forced && !borrow)
-            continue;
-
-        if (efbLum > best.efbLum)
-        {
-            best.found      = true;
-            best.isBorrow   = borrow;
-            best.ray        = r;
-            best.hitPos     = rec5.xyz;
-            best.hitNormal  = rec4.xyz;
-            best.albedoLum  = dot(rec1.rgb, kLum);
-            best.efbLum     = efbLum;
-            best.directLum  = directLum;
-        }
-    }
-    return best;
-}
-
-// The 8-corner trilinear cage the bake's feedback gather samples at one hit
-// point. A VERBATIM replay of BakedGI_Bake.hlsl:58-118 with the weights KEPT
-// instead of immediately folded into the SH sum — the bake discards them, and
-// the weights are the whole diagnostic.
-struct CageSample
-{
-    float3 pos[8];
-    uint   flat[8];
-    float  full[8];   // wFull, the unnormalised gather weight
-    float  share[8];  // wFull / wsum
-    float  wsum;
-    float3 xq;        // the pushed read point (worldPos + n * 0.1 * spacing)
-    float3 cellMin;   // the trilinear cell the pushed point addresses
-};
-
-CageSample BuildCage(StructuredBuffer<float2> vis, float3 worldPos, float3 n,
-                     uint3 dims, float3 gridMin, float spacing)
-{
-    CageSample c;
-    const float3 xq = worldPos + n * (0.1f * spacing);
-
-    const float3 t = clamp((xq - gridMin) / spacing, 0.0f.xxx, float3(dims) - 1.0f);
-    const int3   base = int3(min(floor(t), max(float3(dims) - 2.0f, 0.0f.xxx)));
-    const float3 f = t - float3(base);
-
-    c.xq      = xq;
-    c.cellMin = gridMin + float3(base) * spacing;
-
-    float wsum = 0.0f;
-    [unroll]
-    for (uint k = 0u; k < 8u; ++k)
-    {
-        const int3   off  = int3(k & 1u, (k >> 1u) & 1u, (k >> 2u) & 1u);
-        const float3 w3   = lerp(1.0f.xxx - f, f, float3(off));
-        const float  w    = w3.x * w3.y * w3.z;
-        const uint   flat = BakedGIFlatten(uint3(base + off), dims);
-        const float3 p    = BakedGIProbeWorldPos(flat, uint3(base + off), gridMin, spacing,
-                                                 FrameCB.bakedGIProbeOffsetSRVIndex);
-        const float3 toProbe = p - xq;
-        const float  dist    = length(toProbe);
-
-        float wFull;
-        if (dist < 1e-4f)
-        {
-            wFull = w; // the read point sits on the probe: trivially visible
-        }
-        else
-        {
-            const float3 dirv = toProbe / dist;
-            // Backface from the HIT, not from the pushed point — the same
-            // origin the bake and the render fetch use
-            // (BakedGI_Bake.hlsl, BakedGI.hlsli). A debug view with another
-            // origin would draw a cull the bake does not perform.
-            const float3 toHit = p - worldPos;
-            const float  dHit  = length(toHit);
-            const float  back  = (dHit < 1e-4f) ? 1.0f : saturate(dot(n, toHit / dHit));
-            // Culled BEFORE the moment fetch, exactly as the bake does. A
-            // member behind the hit surface's tangent plane contributes 0 and
-            // is drawn red.
-            wFull = (back <= 0.0f)
-                  ? 0.0f
-                  : w * back * BakedGIChebyshev(BakedGISampleMoments(vis, flat, -dirv), dist);
-        }
-
-        c.pos[k]  = p;
-        c.flat[k] = flat;
-        c.full[k] = wFull;
-        wsum += wFull;
-    }
-
-    c.wsum = wsum;
-    const float inv = (wsum > 1e-6f) ? (1.0f / wsum) : 0.0f;
-    [unroll]
-    for (uint k2 = 0u; k2 < 8u; ++k2)
-        c.share[k2] = c.full[k2] * inv;
-    return c;
 }
 
 // True when `probe` is in the sorted active-region list. The SRV is declared
@@ -1066,119 +869,98 @@ VSOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
         return o;
     }
 
-    // --- Mode 9: Cage Trace — the Efb borrow as geometry ---
-    // Everything above is derived from the dump alone: the record group is the one
-    // the dump replayed (bakedGIRayDebugDir), the ray is that group's largest
-    // carried feedback among the feedback-dominated rays, and the cage is the bake's
-    // own gather replay at that ray's hit point. Nothing here is a second
-    // computation of anything the bake does, and nothing here assumes the SUN
-    // source — the records carry the delta they were traced toward.
-    //
-    // ONE exception, and it is deliberate: bakedGIRayDebugRay lets the UI name
-    // the ray instead of ranking for it, which is the only way to reach a ray
-    // that is not the brightest one. The list it names from is the CPU pool of
-    // the SAME rule, read from the dump's own readback.
+    // --- Mode 9: Cage Trace — the production receiver cage at the stored pick ---
+    // The pick is FrameConstants::bakedGIPickPosition/Normal/View. The cage is
+    // BakedGIComputeCageFetch, the same function the lighting fetch uses, so
+    // the eight probes, the selected tier, and the shares cannot drift from
+    // SampleBakedGIProbeFrom. No dump and no Ray Debug Probe.
     if (mode == BAKED_GI_DEBUG_CAGE)
     {
-        // Early-out BEFORE declaring the SRV, the same way mode 7 does: 0 is a
-        // legal descriptor index, so the no-buffer sentinel cannot index it.
-        if (FrameCB.bakedGIRayDebugSRVIndex == BAKED_GI_RAYFAN_NO_SRV)
+        if (FrameCB.bakedGIPickPosition.w < 0.5f)
             return o;
         if (instance >= BAKED_GI_CAGE_INSTANCES)
             return o;
 
-        const uint dir       = FrameCB.bakedGIRayDebugDir;
-        const uint cageProbe = FrameCB.bakedGIRayDebugProbe;
-        // >= BAKED_GI_RAYFAN_RAYS is the "no override" sentinel. Tested here, not
-        // inside FindCageRay, so an out-of-range value cannot select a record
-        // beyond this direction's 64 — it falls back to the argmax, which is the
-        // behaviour a stale or hand-typed index should have.
-        const uint forcedRay = (FrameCB.bakedGIRayDebugRay < BAKED_GI_RAYFAN_RAYS)
-                             ? FrameCB.bakedGIRayDebugRay
-                             : BAKED_GI_RAYFAN_RAYS;
-        if (dir >= BAKED_GI_DIRECTIONS || cageProbe >= probeCount)
-            return o;
+        const float3 pickPos = FrameCB.bakedGIPickPosition.xyz;
+        const float3 N = normalize(FrameCB.bakedGIPickNormal.xyz);
+        const float3 V = normalize(FrameCB.bakedGIPickView.xyz);
+        const BakedGICageFetch cage = BakedGIComputeCageFetch(pickPos, N, V);
 
-        StructuredBuffer<float4> dbg = ResourceDescriptorHeap[FrameCB.bakedGIRayDebugSRVIndex];
-
-        const CageRay win = FindCageRay(dbg, dir, forcedRay);
-        if (!win.found)
-            return o; // nothing in this direction is feedback-dominated
-
-        // The depth moments are read from the SAME descriptor the runtime fetch
-        // reads (BakedGI.hlsli:273) and no transition is added: the bake writes
-        // them with a UAV barrier and never changes their state, so the fetch and
-        // this pass see one state. A bake must exist for the index to be live;
-        // the renderer gates on BakedGI::IsValid for exactly that reason.
-        StructuredBuffer<float2> vis = ResourceDescriptorHeap[FrameCB.bakedGIProbeVisSRVIndex];
-        const CageSample cs = BuildCage(vis, win.hitPos, win.hitNormal, dims, gridMin, spacing);
+        float share[8];
+        float wsum = 0.0f;
+        [unroll]
+        for (uint k = 0u; k < 8u; ++k)
+        {
+            share[k] = BakedGICageSelectedWeight(cage, k);
+            wsum += share[k];
+        }
+        const float invW = (wsum > 1e-6f) ? (1.0f / wsum) : 0.0f;
+        [unroll]
+        for (uint k2 = 0u; k2 < 8u; ++k2)
+            share[k2] *= invW;
 
         // Ramp divisor: the LARGEST share among the 8, not 1.0. A collapsed cage
         // must still read green-to-red; an absolute ramp would paint every member
         // dark red and report nothing.
         float maxShare = 0.0f;
         [unroll]
-        for (uint k = 0u; k < 8u; ++k)
-            maxShare = max(maxShare, cs.share[k]);
+        for (uint k3 = 0u; k3 < 8u; ++k3)
+            maxShare = max(maxShare, share[k3]);
         const float invMax = (maxShare > 1e-9f) ? (1.0f / maxShare) : 0.0f;
 
-        const float3 probePos = BakedGIProbeCellPos(cageProbe, dims, gridMin, spacing);
-        const float3 corner   = kCubeTris[vid % 36u];
+        const float3 biasedPos = cage.biasedPos;
+        const float3 cellMin = gridMin + float3(cage.cell) * spacing;
+        const float3 corner  = kCubeTris[vid % 36u];
 
         float3 world;
         float3 col;
 
-        if (instance == BAKED_GI_CAGE_SEG_PROBE)
+        if (instance == BAKED_GI_CAGE_SEG_BIAS)
         {
-            // The winning gather ray itself, drawn from the probe to its hit.
-            // WHITE = the feedback dominates at that hit, so this is the borrow
-            // the view exists to show. MAGENTA = a hand-picked ray whose hit is
-            // NOT dominant (see kCagePickOutsidePool): the cage below is a real
-            // gather, but it is not an Efb borrow. Both are drawn, because a
-            // silent blank on an explicitly chosen ray reads as a failure.
-            const float3 d   = win.hitPos - probePos;
+            // Unpushed pick to the DDGI self-shadow biased point. White, so
+            // the bias is distinct from the cage-share ramp.
+            const float3 d   = biasedPos - pickPos;
             const float  len = length(d);
-            col   = win.isBorrow ? float3(0.930f, 0.930f, 0.960f) : kCagePickOutsidePool;
+            col   = float3(0.930f, 0.930f, 0.960f);
             world = (len < 1e-5f)
-                  ? probePos
-                  : OrientedBoxVertex(probePos, d / len, len, spacing * BAKED_GI_CAGE_SEG_HALF, corner);
+                  ? pickPos
+                  : OrientedBoxVertex(pickPos, d / len, len, spacing * BAKED_GI_CAGE_SEG_HALF, corner);
         }
         else if (instance >= BAKED_GI_CAGE_SEG_BASE && instance < BAKED_GI_CAGE_SEG_BASE + 8u)
         {
             const uint   k   = instance - BAKED_GI_CAGE_SEG_BASE;
-            const float3 d   = cs.pos[k] - win.hitPos;
+            const float3 d   = cage.members[k].worldPos - biasedPos;
             const float  len = length(d);
-            col   = CageShareColor(cs.share[k] * invMax);
+            col   = CageShareColor(share[k] * invMax);
             world = (len < 1e-5f)
-                  ? win.hitPos
-                  : OrientedBoxVertex(win.hitPos, d / len, len, spacing * BAKED_GI_CAGE_SEG_HALF, corner);
+                  ? biasedPos
+                  : OrientedBoxVertex(biasedPos, d / len, len, spacing * BAKED_GI_CAGE_SEG_HALF, corner);
         }
         else if (instance >= BAKED_GI_CAGE_MARK_BASE && instance < BAKED_GI_CAGE_MARK_BASE + 8u)
         {
             // A marker at each cage probe, the same ramp colour as its segment,
             // so a member whose segment is edge-on is still visible.
             const uint k = instance - BAKED_GI_CAGE_MARK_BASE;
-            col   = CageShareColor(cs.share[k] * invMax);
-            world = cs.pos[k] + corner * (spacing * BAKED_GI_CAGE_MARK_SIZE);
+            col   = CageShareColor(share[k] * invMax);
+            world = cage.members[k].worldPos + corner * (spacing * BAKED_GI_CAGE_MARK_SIZE);
         }
-        else if (instance == BAKED_GI_CAGE_MARK_PROBE)
-        {
-            col   = float3(0.950f, 0.950f, 0.950f);
-            world = probePos + corner * (spacing * BAKED_GI_CAGE_MARK_SIZE);
-        }
-        else if (instance == BAKED_GI_CAGE_MARK_HIT)
+        else if (instance == BAKED_GI_CAGE_MARK_PICK)
         {
             col   = float3(0.250f, 0.850f, 0.950f);
-            world = win.hitPos + corner * (spacing * BAKED_GI_CAGE_MARK_SIZE);
+            world = pickPos + corner * (spacing * BAKED_GI_CAGE_MARK_SIZE);
+        }
+        else if (instance == BAKED_GI_CAGE_MARK_BIAS)
+        {
+            col   = float3(0.950f, 0.950f, 0.950f);
+            world = biasedPos + corner * (spacing * BAKED_GI_CAGE_MARK_SIZE);
         }
         else
         {
-            // The 12 edges of the trilinear cell of the PUSHED read point. The
-            // gap between this box and the hit point is the 0.1*spacing push,
-            // and crossing the box's far face is what culls a whole cage face.
+            // The 12 edges of the trilinear cell of the biased point. The gap
+            // between this box and the pick is the DDGI self-shadow bias.
             const uint2 e = kCubeEdges[min(instance - BAKED_GI_CAGE_EDGE_BASE, 11u)];
-            const float3 a = cs.cellMin + CageCorner(e.x) * spacing;
-            const float3 b = cs.cellMin + CageCorner(e.y) * spacing;
+            const float3 a = cellMin + CageCorner(e.x) * spacing;
+            const float3 b = cellMin + CageCorner(e.y) * spacing;
             const float3 d = b - a;
             const float  len = length(d);
             col   = float3(0.420f, 0.440f, 0.520f);
@@ -1532,10 +1314,10 @@ VSOut VSMain(uint vid : SV_VertexID, uint instance : SV_InstanceID)
 float4 PSMain(VSOut i) : SV_Target
 {
     // Cage Trace is X-RAY. A wiring trace is only legible if the whole cage is
-    // visible, and its probes sit around, behind and inside the very surface the
-    // traced ray hit. The renderer binds the DEPTH-LESS PSO variant for this
-    // view, so the bound DSV never rejects its geometry; this early return is
-    // the shader-side half of the same contract.
+    // visible, and its probes sit around, behind and inside the picked surface.
+    // The renderer binds the DEPTH-LESS PSO variant for this view, so the bound
+    // DSV never rejects its geometry; this early return is the shader-side half
+    // of the same contract.
     if (FrameCB.bakedGIDebugView == BAKED_GI_DEBUG_CAGE ||
         FrameCB.bakedGIDebugView == BAKED_GI_DEBUG_CLASSIFY)
         return i.color;

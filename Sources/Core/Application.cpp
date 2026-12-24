@@ -168,6 +168,11 @@ void Application::Initialize()
     m_FrameConstants.bakedGIActiveProbeSRVIndex = BakedGI::kActiveProbeNoSRV;
     m_FrameConstants.bakedGIActiveProbeCount = 0;
     m_FrameConstants.bakedGIIrradianceGapRatio = 20.0f;
+    m_FrameConstants.bakedGIPickPad0 = 0;
+    m_FrameConstants.bakedGIPickPad1 = 0;
+    m_FrameConstants.bakedGIPickPosition = { 0.0f, 0.0f, 0.0f, 0.0f };
+    m_FrameConstants.bakedGIPickNormal = { 0.0f, 1.0f, 0.0f, 0.0f };
+    m_FrameConstants.bakedGIPickView = { 0.0f, 0.0f, 1.0f, 0.0f };
     m_FrameConstants.bakedGIDebugScale = 1.0f;
     // Ray-debug constants: the SRV index starts at the "no buffer" sentinel
     // (0xFFFFFFFF), not 0, because 0 is a legal descriptor index. The Ray Fan
@@ -184,9 +189,7 @@ void Application::Initialize()
     m_FrameConstants.bakedGIRayDebugDir = BakedGI::kRayDebugNoDir;
     m_FrameConstants.bakedGIRayDebugSource = (uint32_t)BakedGI::RayDebugSource::Sun;
     m_FrameConstants.bakedGIRayDebugSkyDir = BakedGI::kRayDebugNoDir;
-    // Cage Trace (view 9) ray override: the "no override" sentinel, so the first
-    // frame traces the shader's own argmax. Application::FillRayDebugConstants
-    // overwrites it every frame from m_BakedGIRayDebugRay.
+    // Retired Cage Trace ray override. The field stays; the view reads the pick.
     m_FrameConstants.bakedGIRayDebugRay = BakedGI::kNoRayPick;
     // Efb-contribution balls (view 8): the sentinel until a bake folds the
     // terms, exactly like the ray-debug buffer above. Application::Update
@@ -789,6 +792,25 @@ void Application::Update(float deltaTime)
         // same fill again right after the dump, so the frame that binds the
         // constants for the fan carries the new buffer, probe and verdict.
         FillRayDebugConstants();
+        // Cage Trace (view 9) reads the stored pick. Publish it every frame so
+        // a Shift+click, a Clear Pick, or a sky miss is visible on the next
+        // draw without a dump.
+        if (m_Renderer.HasPickedSurface())
+        {
+            const PickedSurface& pick = m_Renderer.GetPickedSurface();
+            m_FrameConstants.bakedGIPickPosition = {
+                pick.worldPosition[0], pick.worldPosition[1], pick.worldPosition[2], 1.0f };
+            m_FrameConstants.bakedGIPickNormal = {
+                pick.worldNormal[0], pick.worldNormal[1], pick.worldNormal[2], 0.0f };
+            m_FrameConstants.bakedGIPickView = {
+                pick.viewDirection[0], pick.viewDirection[1], pick.viewDirection[2], 0.0f };
+        }
+        else
+        {
+            m_FrameConstants.bakedGIPickPosition = { 0.0f, 0.0f, 0.0f, 0.0f };
+            m_FrameConstants.bakedGIPickNormal = { 0.0f, 1.0f, 0.0f, 0.0f };
+            m_FrameConstants.bakedGIPickView = { 0.0f, 0.0f, 1.0f, 0.0f };
+        }
         // The sun fold for THIS frame: the Ray Fan's direction and the Sun
         // Directions view's 16 weights. Refilled every frame because the sun
         // moves; a dump does not change it, so Render does not call it again.
@@ -907,9 +929,9 @@ void Application::FillRayDebugConstants()
     BakedGI& gi = m_Renderer.GetBakedGI();
     const bool hasRayDebugBuffer = gi.HasRayDebugBuffer();
     m_FrameConstants.bakedGIRayDebugSRVIndex = hasRayDebugBuffer ? gi.GetRayDebugSRVIndex() : 0xFFFFFFFFu;
-    // Ray Fan and Cage Trace read the dumped probe, so the picture matches the
-    // records. Classify Rays (view 13) retraces live and follows the UI field,
-    // dump or no dump.
+    // Ray Fan reads the dumped probe, so the picture matches the records.
+    // Classify Rays (view 13) retraces live and follows the UI field,
+    // dump or no dump. Cage Trace reads the stored pick, not this probe.
     if (m_BakedGIDebugView == 13)
     {
         uint32_t probe = (uint32_t)std::max(0, m_RayDebugProbeIndex);
@@ -927,16 +949,13 @@ void Application::FillRayDebugConstants()
     // Cached by the last dump (BakedGI::GetRayDebugKnownInvalid). True is the
     // no-claim value, so an unknown verdict does not dim the fan.
     m_FrameConstants.bakedGIRayDebugValid    = gi.GetRayDebugKnownInvalid() ? 0u : 1u;
-    // Cage Trace ray override. The member's -1 for "shader's own argmax" is
-    // published as the sentinel, and anything outside the ray range is treated as
-    // "no override" rather than clamped: a clamp would silently trace a DIFFERENT
-    // ray than the one the panel names. The shader applies the same test, so the
-    // text and the picture agree even if this fill never ran.
+    // Retired Cage Trace ray override. Published so the append-only field stays
+    // defined; the view reads the stored pick.
     m_FrameConstants.bakedGIRayDebugRay =
         (m_BakedGIRayDebugRay < 0 || (uint32_t)m_BakedGIRayDebugRay >= BakedGI::kDebugGatherRays)
             ? BakedGI::kNoRayPick
             : (uint32_t)m_BakedGIRayDebugRay;
-    // The record GROUP the fan, the labels and the Cage Trace read, and the source
+    // The record GROUP the fan and the labels read, and the source
     // it came from. kRayDebugNoDir with no dump: the shader's direction guard
     // rejects it, and the DeltaDirections channel then marks no bin.
     //
@@ -996,7 +1015,7 @@ void Application::FillEfbBallConstants()
 //   - the to-sun direction of the current HOUR, for the 17th box that same
 //     channel draws (FrameConstants::bakedGISunDir),
 // plus the hour state the fold starts at (m_BakedGISunState), for the UI text.
-// The record group the Ray Fan and the Cage Trace read is NOT part of the fold: it
+// The record group the Ray Fan reads is NOT part of the fold: it
 // belongs to the dump, and FillRayDebugConstants publishes it.
 //
 // All of it comes from ONE BakedGI::SunBlendForHour and ONE
@@ -2646,7 +2665,7 @@ void Application::RenderImGui()
                 // --- WHICH BAKED TABLE the next dump replays ---
                 // Two entries, and the index IS BakedGI::RayDebugSource, so the
                 // three spellings of the value cannot drift. The selection is read
-                // only here, by the dump; the Ray Fan and the Cage Trace write their
+                // only here, by the dump; the Ray Fan writes its
                 // labels from BakedGI's RECORDED source, so a change here can never
                 // relabel records that already exist.
                 const char* rayDebugSources[] = { "Sun", "Sky" };
@@ -2799,15 +2818,12 @@ void Application::RenderImGui()
                                       "the Efb term added, and where. The ball's DC reads as the feedback's share of that term's\n"
                                       "transport. Term 1 is black by construction: the bake gates feedback off there. Needs a bake\n"
                                       "from the dispatch path; a Probes/ cache load has no per-term tables and draws nothing.\n"
-                                      "Cage Trace: ONE probe (the Ray Debug Probe above). It derives the chain — the record\n"
-                                      "group on screen (the sun hour state, or the displayed sky bin), that record's largest\n"
-                                      "FEEDBACK-DOMINATED ray (a shaded ray whose Efb term\n"
-                                      "beats its NdotD*Vhit term), a line from the probe to that ray's hit, and the 8 trilinear\n"
-                                      "cage probes the bake's feedback gather actually sampled at that hit. GREEN = the largest\n"
-                                      "share of the gather, AMBER = middle, RED = smallest or a member the backface test culled.\n"
-                                      "The dim wireframe is the trilinear cell of the PUSHED read point (hit + n*0.1*spacing);\n"
-                                      "a cage face swapped for another cell means the push crossed that box. X-RAY: this view\n"
-                                      "skips the depth test. Needs a bake AND a dump — press \"Dump Probe Ray Debug\" first.\n"
+                                      "Cage Trace: the production receiver cage at the stored Shift+click pick. It evaluates\n"
+                                      "the same BakedGIComputeCageFetch the lighting fetch uses: DDGI self-shadow bias, 8\n"
+                                      "trilinear probes, backface, and Chebyshev. CYAN = the unpushed pick, WHITE = the biased\n"
+                                      "point, GREEN = the largest share of the selected tier, AMBER = middle, RED = smallest or\n"
+                                      "a member that tier rejected. The dim wireframe is the trilinear cell of the biased point.\n"
+                                      "X-RAY: this view skips the depth test. Needs a bake AND a pick.\n"
                                       "Photon Map: one small cube per first-bounce sun deposit of the RESIDENT map (press\n"
                                       "\"Bake Photon Map\" first; a re-bake voids the map). Dot spacing = deposit density, so\n"
                                       "the view answers where the sun's flux lands and how dense the coverage is. Colour = the\n"
@@ -3061,7 +3077,7 @@ void Application::RenderImGui()
                     // pure view switch. SetRayDebugSkyDirection touches CPU state and
                     // nothing else: no dispatch, no readback, no Map, no wait, and no
                     // bake. The channels, the labels, the DeltaDirections cyan marker
-                    // and the Cage Trace pool all read the same one value, so the
+                    // all read the same one value, so the
                     // number here and the rays on screen cannot disagree.
                     //
                     // DeltaDirections needs no browser: it draws the bins themselves.
@@ -3079,8 +3095,8 @@ void Application::RenderImGui()
                             ImGui::SetTooltip("Which recorded sky bin the 64 rays belong to, 0..%d.\n"
                                               "ALL bins were recorded by the last dump, so this only changes\n"
                                               "which group is read: no dump, no GPU wait, no re-bake.\n"
-                                              "The label above, the channels, the self-check readout and the\n"
-                                              "Cage Trace pool follow it, and the DeltaDirections channel\n"
+                                              "The label above, the channels and the self-check readout follow it,\n"
+                                              "and the DeltaDirections channel\n"
                                               "moves its thicker CYAN box to the same bin.\n"
                                               "Direction = BakedGIDeltaDirection(bin) in BakedGI.hlsli:\n"
                                               "y = (bin+0.5)/16, phi = bin*2.39996323 (golden angle),\n"
@@ -3154,16 +3170,8 @@ void Application::RenderImGui()
 
                 if (m_BakedGIDebugView == 9)
                 {
-                    // Cage Trace. The panel says WHICH probe and WHICH ray will be
-                    // traced. The probe is the dump's; the ray is either the
-                    // shader's own argmax or a row of the pool below.
-                    //
-                    // The pool is the dump's OWN readback (BakedGI::GetRayCandidates),
-                    // so its numbers are the trace's numbers rather than a second
-                    // computation. Its lists cover every group: a SKY dump fills all
-                    // 16, a SUN dump fills group 0 and leaves the rest empty. So the
-                    // lookup is by the DISPLAYED group index, and moving the Sky Bin
-                    // control re-lists at once, from the same readback.
+                    // Cage Trace. The panel names the stored pick the shader
+                    // evaluates. No dump and no Ray Debug Probe.
                     const BakedGI& cageGI = m_Renderer.GetBakedGI();
                     if (!cageGI.IsValid())
                     {
@@ -3172,136 +3180,30 @@ void Application::RenderImGui()
                                            "Chebyshev weight — press \"Rebuild GI Probes\".");
                         ImGui::PopStyleColor();
                     }
-                    else if (!cageGI.HasRayDebugBuffer())
+                    else if (!m_Renderer.HasPickedSurface())
                     {
                         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.62f, 0.15f, 1.0f));
-                        ImGui::TextWrapped("No ray dump. Press \"Dump Probe Ray Debug\" above — the trace "
-                                           "follows the dumped probe's records.");
+                        ImGui::TextWrapped("No surface picked. Shift+left-click a surface — the trace "
+                                           "draws the production receiver cage at that pick.");
                         ImGui::PopStyleColor();
                     }
                     else
                     {
-                        // The DISPLAYED record GROUP is the pool that describes the
-                        // trace: group 0 for the SUN source, the displayed bin's own
-                        // group for the SKY source. One lookup, used by the label and
-                        // by both pool reads below, so the panel cannot describe one
-                        // group and read another. The Sky Bin browser moves this value
-                        // and the label with it.
-                        const uint32_t cageGroup = cageGI.GetRayDebugDir();
-                        const bool cageSky = (cageGI.GetRayDebugSource() == BakedGI::RayDebugSource::Sky);
-                        if (cageSky)
-                        {
-                            ImGui::Text("Cage Trace: probe %u, source SKY, displayed sky bin %u — picks from group %u",
-                                        cageGI.GetRayDebugProbe(), cageGI.GetRayDebugSkyDirection(), cageGroup);
-                        }
-                        else
-                        {
-                            ImGui::Text("Cage Trace: probe %u, source SUN, hour state %u — picks from group %u",
-                                        cageGI.GetRayDebugProbe(), cageGI.GetRayDebugSunState(), cageGroup);
-                        }
+                        const PickedSurface& pick = m_Renderer.GetPickedSurface();
+                        ImGui::Text("Cage Trace: pick (%.3f, %.3f, %.3f)  pixel (%u, %u)",
+                                    pick.worldPosition[0], pick.worldPosition[1], pick.worldPosition[2],
+                                    pick.pixelX, pick.pixelY);
                         if (ImGui::IsItemHovered())
-                            ImGui::SetTooltip("The probe and the source are the dump's own values. The record\n"
-                                              "group is the DISPLAYED one: group 0 for SUN, the Sky Bin the Ray\n"
-                                              "Fan shows for SKY, so this line and the trace describe one group\n"
-                                              "and the Sky Bin control moves both. What the\n"
-                                              "trace draws:\n"
-                                              "  the probe -> hit segment, then the 8 trilinear cage probes the\n"
-                                              "  bake's feedback gather actually sampled at that hit, then the\n"
-                                              "  trilinear CELL of the pushed read point (hit + n*0.1*spacing) as a\n"
-                                              "  dim wireframe — a cage face falling into another cell means that\n"
-                                              "  push crossed the box.\n"
-                                              "GREEN = the largest share of the 8-probe gather, AMBER = the middle,\n"
-                                              "RED = the smallest or a backface-culled member (share 0). The ramp\n"
-                                              "is scaled by the LARGEST share, so a collapsed cage still reads —\n"
-                                              "the absolute level is the dump's readout, not this colour.\n"
-                                              "X-RAY: the view skips the depth test.");
-
-                        if (cageGI.GetRayCandidateDirs() == 0u)
-                        {
-                            // A ray-debug buffer exists, so a dump happened. The pool is
-                            // filled by that dump's readout, so an empty one means the
-                            // readout did not complete — not that the rule found nothing.
-                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.62f, 0.15f, 1.0f));
-                            ImGui::TextWrapped("No picker pool: the last dump's readout did not complete "
-                                               "(the readback could not be mapped), so the ray cannot be "
-                                               "steered and the trace is the shader's own pick.");
-                            ImGui::PopStyleColor();
-                        }
-                        else
-                        {
-                            const uint32_t dir = cageGroup;
-                            const auto& pool = cageGI.GetRayCandidates(dir);
-
-                            const BakedGI::RayCandidate* sel = nullptr;
-                            for (const BakedGI::RayCandidate& c : pool)
-                            {
-                                if ((int)c.ray == m_BakedGIRayDebugRay) { sel = &c; break; }
-                            }
-
-                            char preview[192];
-                            if (m_BakedGIRayDebugRay < 0)
-                                snprintf(preview, sizeof(preview),
-                                         "Auto - largest carried Efb (%zu in pool)", pool.size());
-                            else if (sel)
-                                snprintf(preview, sizeof(preview), "ray %u  efb %.3f  direct %.3f",
-                                         sel->ray, sel->efbLum, sel->directLum);
-                            else
-                                snprintf(preview, sizeof(preview), "ray %d  (not in this pool)",
-                                         m_BakedGIRayDebugRay);
-
-                            ImGui::SetNextItemWidth(300.f);
-                            if (ImGui::BeginCombo("Cage Ray", preview))
-                            {
-                                if (ImGui::Selectable("Auto - largest carried Efb", m_BakedGIRayDebugRay < 0))
-                                    m_BakedGIRayDebugRay = -1;
-                                for (const BakedGI::RayCandidate& c : pool)
-                                {
-                                    char label[192];
-                                    snprintf(label, sizeof(label),
-                                             "ray %2u   score %.3f   efb %.3f   direct %.3f   alb %.3f",
-                                             c.ray, c.score, c.efbLum, c.directLum, c.albedoLum);
-                                    if (ImGui::Selectable(label, (int)c.ray == m_BakedGIRayDebugRay))
-                                        m_BakedGIRayDebugRay = (int)c.ray;
-                                }
-                                if (pool.empty())
-                                    ImGui::TextDisabled("(no feedback-dominated ray here)");
-                                ImGui::EndCombo();
-                            }
-                            if (ImGui::IsItemHovered())
-                                ImGui::SetTooltip("Which gather ray of direction %u to trace. The pool is every SHADED\n"
-                                                  "ray of that direction whose Efb term beats its NdotD*Vhit term —\n"
-                                                  "\"direct < Efb\" — enumerated from the dump's own readback, so these\n"
-                                                  "numbers ARE the record's.\n"
-                                                  "score = luminance(diffAlbedo * Efb), the trace's ranking key: the\n"
-                                                  "bake's band-0 coefficient is one constant times the ray's radiance,\n"
-                                                  "and diffAlbedo stays inside the product because a ray onto a dark or\n"
-                                                  "blue surface carries a large Efb and contributes almost nothing.\n"
-                                                  "Auto leaves the pick to the shader's argmax, which is this list's\n"
-                                                  "largest score. The rows are in RAY order; the printed step-2c table\n"
-                                                  "is the score order of the same list.\n"
-                                                  "The pick survives a dump on purpose (it keeps tracking one ray index\n"
-                                                  "while the probe changes). A pick that is not in the current\n"
-                                                  "direction's pool is drawn MAGENTA.", dir);
-                        }
-
-                        if (m_BakedGIRayDebugRay >= 0)
-                        {
-                            const auto& check = cageGI.GetRayCandidates(cageGroup);
-                            bool inPool = false;
-                            for (const BakedGI::RayCandidate& c : check)
-                                if ((int)c.ray == m_BakedGIRayDebugRay) { inPool = true; break; }
-
-                            if (!inPool)
-                            {
-                                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.87f, 0.18f, 0.87f, 1.0f));
-                                ImGui::TextWrapped("ray %d is not in this direction's pool. The shader still "
-                                                   "traces it when it is a shaded ray — the probe->hit segment "
-                                                   "is then MAGENTA, marking that its hit is not an Efb "
-                                                   "borrow. A sky miss or a backface reject draws nothing.",
-                                                   m_BakedGIRayDebugRay);
-                                ImGui::PopStyleColor();
-                            }
-                        }
+                            ImGui::SetTooltip("The cage is BakedGIComputeCageFetch at the stored pick:\n"
+                                              "the same function the lighting fetch uses. What the trace draws:\n"
+                                              "  CYAN marker = unpushed pick\n"
+                                              "  WHITE marker and segment = DDGI self-shadow biased point\n"
+                                              "  8 cage probes coloured by share of the selected tier\n"
+                                              "  dim wireframe = trilinear cell of the biased point\n"
+                                              "GREEN = the largest share, AMBER = the middle,\n"
+                                              "RED = the smallest or a member the selected tier rejected.\n"
+                                              "The ramp is scaled by the LARGEST share, so a collapsed cage\n"
+                                              "still reads. X-RAY: the view skips the depth test.");
                     }
                 }
 
