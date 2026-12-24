@@ -27,4 +27,6 @@ namespace EngineJson
     bool HasParam(const std::string& paramsJson, const char* key);
     bool FindBoolParam(const std::string& paramsJson, const char* key, bool& out);
     bool FindIntArrayParam(const std::string& paramsJson, const char* key, std::vector<int64_t>& out);
+    bool FindFloatArrayParam(const std::string& paramsJson, const char* key, std::vector<float>& out);
+    bool FindFloat3ArrayParam(const std::string& paramsJson, const char* key, std::vector<float>& out);
 }

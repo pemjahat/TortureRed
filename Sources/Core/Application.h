@@ -28,6 +28,8 @@ public:
     const Camera& GetCamera() const { return m_Camera; }
     Renderer& GetRenderer() { return m_Renderer; }
     const Renderer& GetRenderer() const { return m_Renderer; }
+    Model& GetModel() { return m_Model; }
+    const Model& GetModel() const { return m_Model; }
     float GetBakedGIActiveRadius() const { return m_BakedGIActiveRadius; }
     const FrameConstants& GetFrameConstants() const { return m_FrameConstants; }
     // Same region description Active Region uses: camera position, radius, and

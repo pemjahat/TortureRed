@@ -359,6 +359,38 @@ public:
                                        uint32_t skyMatrixSRVIndex);
     bool ReadProbeIrradianceReadback(uint32_t count, std::vector<ProbeIrradianceSample>& out) const;
 
+    static constexpr uint32_t kMaxProbeDirectionalReads = 256u;
+
+    struct ProbeDirectionalSample
+    {
+        uint32_t index = 0;
+        bool     valid = false;
+        float    skyBounce[3] = {};
+        float    skyBounceLum = 0.0f;
+        float    sunBounce[3] = {};
+        float    sunBounceLum = 0.0f;
+        float    skyAmbient[3] = {};
+        float    skyAmbientLum = 0.0f;
+        float    total[3] = {};
+        float    totalLum = 0.0f;
+        float    totalClamped[3] = {};
+        float    totalClampedLum = 0.0f;
+        float    skyVisOpenMean = 0.0f;
+        float    skyVis[16] = {};
+        float    skyAmbientBin[16][3] = {};
+    };
+
+    // On-demand directional lighting readback. Evaluates sky bounce, sun
+    // bounce, and sky ambient SH9 at `worldNormal`. The caller executes the
+    // list and waits, then calls ReadProbeDirectionalReadback.
+    bool RecordProbeDirectionalReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
+                                        ID3D12RootSignature* rootSignature,
+                                        D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                        const uint32_t* probeIndices, uint32_t count,
+                                        const float worldNormal[3],
+                                        uint32_t skyMatrixSRVIndex);
+    bool ReadProbeDirectionalReadback(uint32_t count, std::vector<ProbeDirectionalSample>& out) const;
+
     struct ReceiverSample
     {
         float    biasedPosition[3] = {};
@@ -423,6 +455,101 @@ public:
                                        const float worldPosition[3], const float worldNormal[3],
                                        const float viewDirection[3]);
     bool ReadReceiverWeightsReadback(ReceiverWeightsSample& out) const;
+
+    static constexpr uint32_t kMaxProbeGeometryReads = 256u;
+    static constexpr uint32_t kMaxProbeGeometryRayReads = 8u;
+
+    struct ProbeGeometryRay
+    {
+        float    dir[3] = {};
+        float    hitT = -1.0f;
+        uint32_t status = 0;
+        uint32_t instance = 0;
+        uint32_t primitive = 0;
+    };
+
+    struct ProbeGeometrySample
+    {
+        uint32_t index = 0;
+        uint32_t cell[3] = {};
+        float    latticePosition[3] = {};
+        float    offset[3] = {};
+        float    offsetLength = 0.0f;
+        float    worldPosition[3] = {};
+        uint32_t storedMeta = 0;
+        bool     storedValid = false;
+        bool     storedDeadBackface = false;
+        uint32_t backfaceCount = 0;
+        uint32_t frontfaceCount = 0;
+        uint32_t missCount = 0;
+        bool     replayValid = false;
+        bool     validityMatch = false;
+        float    clearance[6] = {};
+        uint32_t clearanceOpenMask = 0;
+        float    minClearance = 0.0f;
+        bool     minClearanceOpen = false;
+        ProbeGeometryRay rays[32] = {};
+    };
+
+    bool RecordProbeGeometryReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
+                                     ID3D12RootSignature* rootSignature,
+                                     D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                     D3D12_GPU_VIRTUAL_ADDRESS tlasAddress,
+                                     D3D12_GPU_VIRTUAL_ADDRESS materialsAddress,
+                                     D3D12_GPU_VIRTUAL_ADDRESS drawNodesAddress,
+                                     D3D12_GPU_VIRTUAL_ADDRESS indicesAddress,
+                                     D3D12_GPU_VIRTUAL_ADDRESS verticesAddress,
+                                     const uint32_t* probeIndices, uint32_t count,
+                                     bool includeRays);
+    bool ReadProbeGeometryReadback(uint32_t count, bool includeRays,
+                                   std::vector<ProbeGeometrySample>& out) const;
+
+    static constexpr uint32_t kMaxProbeOffsetCandidates = 64u;
+    static constexpr uint32_t kProbeOffsetSkySamples = 16u;
+
+    struct ProbeOffsetEvalSample
+    {
+        float    offset[3] = {};
+        float    offsetLength = 0.0f;
+        float    worldPosition[3] = {};
+        float    distanceMoved = 0.0f;
+        bool     replayValid = false;
+        uint32_t backfaceCount = 0;
+        uint32_t frontfaceCount = 0;
+        uint32_t missCount = 0;
+        float    clearance[6] = {};
+        uint32_t clearanceOpenMask = 0;
+        float    minClearance = 0.0f;
+        bool     minClearanceOpen = false;
+        bool     segmentHit = false;
+        float    segmentHitT = -1.0f;
+        bool     segmentHitBackface = false;
+        float    segmentHitNormal[3] = {};
+        uint32_t skySampleCount = 0;
+        uint32_t skyOpenCount = 0;
+        float    skyOpenFraction = 0.0f;
+        bool     hasReceiver = false;
+        float    receiverDistance = 0.0f;
+        float    receiverFacing = 0.0f;
+        bool     receiverVisible = false;
+    };
+
+    // On-demand hypothetical offset evaluation. Slot 0 of `offsets` is the
+    // live baseline; later slots are candidate lattice offsets. The caller
+    // executes the list and waits, then calls ReadProbeOffsetEvalReadback.
+    bool RecordProbeOffsetEvalReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
+                                       ID3D12RootSignature* rootSignature,
+                                       D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                       D3D12_GPU_VIRTUAL_ADDRESS tlasAddress,
+                                       D3D12_GPU_VIRTUAL_ADDRESS materialsAddress,
+                                       D3D12_GPU_VIRTUAL_ADDRESS drawNodesAddress,
+                                       D3D12_GPU_VIRTUAL_ADDRESS indicesAddress,
+                                       D3D12_GPU_VIRTUAL_ADDRESS verticesAddress,
+                                       uint32_t probeIndex,
+                                       const float* offsets, uint32_t evalCount,
+                                       const float* receiverPosition,
+                                       const float* receiverNormal);
+    bool ReadProbeOffsetEvalReadback(uint32_t evalCount, std::vector<ProbeOffsetEvalSample>& out) const;
 
     // CPU shadow. RecordProbeOffsetUpload copies it to the GPU buffer.
     // Returns false when probe is out of range, no buffer exists, or a
@@ -1122,6 +1249,23 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_ReceiverWeightsPSO; // MCP cage-weight dump
     GPUBuffer m_ReceiverWeightsOut;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_ReceiverWeightsReadback;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_ProbeGeometryPSO; // MCP geometry readback
+    GPUBuffer m_ProbeGeometryIndices;
+    GPUBuffer m_ProbeGeometryIndexUpload;
+    GPUBuffer m_ProbeGeometryOut;
+    GPUBuffer m_ProbeGeometryRayOut;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_ProbeGeometryReadback;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_ProbeGeometryRayReadback;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_ProbeDirectionalPSO; // MCP directional irradiance
+    GPUBuffer m_ProbeDirectionalIndices;
+    GPUBuffer m_ProbeDirectionalIndexUpload;
+    GPUBuffer m_ProbeDirectionalOut;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_ProbeDirectionalReadback;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> m_ProbeOffsetEvalPSO; // MCP offset evaluation
+    GPUBuffer m_ProbeOffsetEvalOffsets;
+    GPUBuffer m_ProbeOffsetEvalUpload;
+    GPUBuffer m_ProbeOffsetEvalOut;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_ProbeOffsetEvalReadback;
     bool     m_PhotonValid = false;
     uint32_t m_PhotonTotal = 0;      // Σ min(count, cap) — set by LogPhotonStats
     uint32_t m_PhotonSunState = 0;

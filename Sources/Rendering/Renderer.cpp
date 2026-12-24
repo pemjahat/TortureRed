@@ -802,7 +802,10 @@ void Renderer::CreateRootSignature()
         std::max(sizeof(BakedGIPhotonEmitParams),
         std::max(sizeof(BakedGIProbeIrradianceParams),
         std::max(sizeof(BakedGIReceiverParams),
-        sizeof(DDGIParams)))))))))));
+        std::max(sizeof(BakedGIProbeGeometryParams),
+        std::max(sizeof(BakedGIProbeDirectionalParams),
+        std::max(sizeof(BakedGIProbeOffsetEvalParams),
+        sizeof(DDGIParams))))))))))))));
     rootParameters[12].InitAsConstants(static_cast<UINT>(kParam12Max / 4), 2, 0); // b2: max of all shared-slot params
 
     CD3DX12_STATIC_SAMPLER_DESC samplers[2];
@@ -1300,6 +1303,26 @@ bool Renderer::ReadBakedGIProbeIrradiance(const uint32_t* probeIndices, uint32_t
     return m_BakedGI.ReadProbeIrradianceReadback(count, out);
 }
 
+bool Renderer::ReadBakedGIProbeDirectionalIrradiance(const uint32_t* probeIndices, uint32_t count,
+                                                     const float worldNormal[3],
+                                                     std::vector<BakedGI::ProbeDirectionalSample>& out)
+{
+    out.clear();
+    if (!probeIndices || count == 0u || !worldNormal || !m_BakedGI.IsValid())
+        return false;
+
+    CHECK_HR(m_CommandAllocator->Reset(), "CommandAllocator Reset failed");
+    CHECK_HR(m_CommandList->Reset(m_CommandAllocator.Get(), nullptr), "CommandList Reset failed");
+
+    const bool recorded = m_BakedGI.RecordProbeDirectionalReadback(
+        m_Device.Get(), m_CommandList.Get(), m_RootSignature.Get(),
+        m_FrameCB.gpuAddress, probeIndices, count, worldNormal, GetSkyMatrixSRVIndex());
+    ExecuteCommandList();
+    if (!recorded)
+        return false;
+    return m_BakedGI.ReadProbeDirectionalReadback(count, out);
+}
+
 bool Renderer::ReadBakedGIReceiver(const FrameConstants& frame,
                                    const float worldPosition[3], const float worldNormal[3],
                                    const float viewDirection[3],
@@ -1344,6 +1367,67 @@ bool Renderer::ReadBakedGIReceiverWeights(const FrameConstants& frame,
     if (!recorded)
         return false;
     return m_BakedGI.ReadReceiverWeightsReadback(out);
+}
+
+bool Renderer::ReadBakedGIProbeGeometry(Model* model, const FrameConstants& frame,
+                                        const uint32_t* probeIndices, uint32_t count, bool includeRays,
+                                        std::vector<BakedGI::ProbeGeometrySample>& out)
+{
+    out.clear();
+    if (!model || !probeIndices || count == 0u || !m_BakedGI.IsValid())
+        return false;
+    if (!m_RayTracingSupported)
+        return false;
+
+    memcpy(m_FrameCB.cpuPtr, &frame, sizeof(FrameConstants));
+
+    CHECK_HR(m_CommandAllocator->Reset(), "CommandAllocator Reset failed");
+    CHECK_HR(m_CommandList->Reset(m_CommandAllocator.Get(), nullptr), "CommandList Reset failed");
+
+    const bool recorded = m_BakedGI.RecordProbeGeometryReadback(
+        m_Device.Get(), m_CommandList.Get(), m_RootSignature.Get(),
+        m_FrameCB.gpuAddress,
+        m_AccelStructure.GetTLASGPUAddress(),
+        model->GetMaterialBufferAddress(),
+        model->GetDrawNodeBufferAddress(),
+        model->GetGlobalIndexBufferAddress(),
+        model->GetGlobalVertexBufferAddress(),
+        probeIndices, count, includeRays);
+    ExecuteCommandList();
+    if (!recorded)
+        return false;
+    return m_BakedGI.ReadProbeGeometryReadback(count, includeRays, out);
+}
+
+bool Renderer::ReadBakedGIProbeOffsetEval(Model* model, const FrameConstants& frame,
+                                          uint32_t probeIndex, const float* offsets, uint32_t evalCount,
+                                          const float* receiverPosition, const float* receiverNormal,
+                                          std::vector<BakedGI::ProbeOffsetEvalSample>& out)
+{
+    out.clear();
+    if (!model || !offsets || evalCount == 0u || !m_BakedGI.IsValid())
+        return false;
+    if (!m_RayTracingSupported)
+        return false;
+
+    memcpy(m_FrameCB.cpuPtr, &frame, sizeof(FrameConstants));
+
+    CHECK_HR(m_CommandAllocator->Reset(), "CommandAllocator Reset failed");
+    CHECK_HR(m_CommandList->Reset(m_CommandAllocator.Get(), nullptr), "CommandList Reset failed");
+
+    const bool recorded = m_BakedGI.RecordProbeOffsetEvalReadback(
+        m_Device.Get(), m_CommandList.Get(), m_RootSignature.Get(),
+        m_FrameCB.gpuAddress,
+        m_AccelStructure.GetTLASGPUAddress(),
+        model->GetMaterialBufferAddress(),
+        model->GetDrawNodeBufferAddress(),
+        model->GetGlobalIndexBufferAddress(),
+        model->GetGlobalVertexBufferAddress(),
+        probeIndex, offsets, evalCount, receiverPosition, receiverNormal);
+    ExecuteCommandList();
+    if (!recorded)
+        return false;
+    return m_BakedGI.ReadProbeOffsetEvalReadback(evalCount, out);
 }
 
 void Renderer::DrawBakedGIProbeDebug(Model* model, const FrameConstants& frame, uint32_t outputWidth, uint32_t outputHeight)

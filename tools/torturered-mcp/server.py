@@ -84,6 +84,78 @@ def get_gi_probe_irradiance(
 
 
 @mcp.tool()
+def get_gi_probe_directional_irradiance(
+    probe_indices: list[int] | None = None,
+    normal: list[float] | None = None,
+    include_sky_bins: bool = True,
+    radius_m: float = 0.0,
+    max_count: int = 32,
+    use_frustum: bool = False,
+) -> dict:
+    """Return sky bounce, sun bounce, and sky ambient inside named GI probes, evaluated at a normal.
+
+    Pass probe_indices to read those probes and skip the camera walk.
+    Otherwise pass radius_m <= 0 to use the live Active Radius. max_count is clamped to 1..256.
+    Set use_frustum to keep only probes inside the live camera frustum, expanded by 1.5 spacings.
+    Pass normal as [x, y, z], or omit it to use the stored pick normal.
+    Set include_sky_bins to attach the 16 sky-visibility bins and per-bin ambient.
+    """
+    params: dict = {"include_sky_bins": include_sky_bins}
+    if probe_indices is not None:
+        params["probe_indices"] = probe_indices
+    else:
+        params["max_count"] = max_count
+        params["use_frustum"] = use_frustum
+        if radius_m > 0.0:
+            params["radius_m"] = radius_m
+    if normal is not None:
+        params["normal"] = normal
+    return _call("get_gi_probe_directional_irradiance", params)
+
+
+@mcp.tool()
+def get_gi_probe_geometry(
+    probe_indices: list[int] | None = None,
+    radius_m: float = 0.0,
+    max_count: int = 32,
+    use_frustum: bool = False,
+    include_rays: bool = False,
+) -> dict:
+    """Return placement, classification replay, and six-axis clearance for GI probes.
+
+    Pass probe_indices to read those probes and skip the camera walk.
+    Otherwise pass radius_m <= 0 to use the live Active Radius. max_count is clamped to 1..256.
+    Set use_frustum to keep only probes inside the live camera frustum, expanded by 1.5 spacings.
+    Set include_rays to attach the 32 classification records; that requires at most 8 probes.
+    """
+    params: dict = {"include_rays": include_rays}
+    if probe_indices is not None:
+        params["probe_indices"] = probe_indices
+    else:
+        params["max_count"] = max_count
+        params["use_frustum"] = use_frustum
+        if radius_m > 0.0:
+            params["radius_m"] = radius_m
+    return _call("get_gi_probe_geometry", params)
+
+
+@mcp.tool()
+def evaluate_gi_probe_offsets(probe_index: int, candidate_offsets: list[list[float]]) -> dict:
+    """Evaluate hypothetical GI probe offsets without moving the live probe.
+
+    Each candidate is an absolute lattice offset in meters, not a delta from the
+    current position. Offsets longer than 0.45 * spacing are rejected.
+    Returns the current position as baseline, then candidates in request order.
+    When a surface is picked, each position also reports receiver distance,
+    facing, and line of sight.
+    """
+    return _call(
+        "evaluate_gi_probe_offsets",
+        {"probe_index": probe_index, "candidate_offsets": candidate_offsets},
+    )
+
+
+@mcp.tool()
 def get_gi_receiver() -> dict:
     """Return the stored picked surface and the baked GI evaluated at that receiver.
 

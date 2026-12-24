@@ -334,4 +334,109 @@ bool FindIntArrayParam(const std::string& paramsJson, const char* key, std::vect
     }
     return false;
 }
+
+bool FindFloatArrayParam(const std::string& paramsJson, const char* key, std::vector<float>& out)
+{
+    out.clear();
+    if (paramsJson.empty() || key == nullptr)
+        return false;
+
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    const int needed = jsmn_parse(&parser, paramsJson.c_str(), paramsJson.size(), nullptr, 0);
+    if (needed <= 0)
+        return false;
+
+    std::vector<jsmntok_t> tokens((size_t)needed);
+    jsmn_init(&parser);
+    const int count = jsmn_parse(&parser, paramsJson.c_str(), paramsJson.size(), tokens.data(), (unsigned)tokens.size());
+    if (count <= 0 || tokens[0].type != JSMN_OBJECT)
+        return false;
+
+    int i = 1;
+    while (i < count)
+    {
+        if (tokens[i].type != JSMN_STRING || i + 1 >= count)
+            return false;
+        const jsmntok_t& keyTok = tokens[i];
+        const jsmntok_t& valTok = tokens[i + 1];
+        if (TokenEquals(paramsJson, keyTok, key))
+        {
+            if (valTok.type != JSMN_ARRAY)
+                return false;
+            int child = i + 2;
+            for (int n = 0; n < valTok.size; ++n)
+            {
+                if (child >= count || tokens[child].type != JSMN_PRIMITIVE)
+                    return false;
+                const std::string tok = TokenString(paramsJson, tokens[child]);
+                char* end = nullptr;
+                const float v = std::strtof(tok.c_str(), &end);
+                if (end == tok.c_str() || *end != '\0')
+                    return false;
+                out.push_back(v);
+                child = SkipToken(tokens, child);
+            }
+            return true;
+        }
+        i = SkipToken(tokens, i + 1);
+    }
+    return false;
+}
+
+bool FindFloat3ArrayParam(const std::string& paramsJson, const char* key, std::vector<float>& out)
+{
+    out.clear();
+    if (paramsJson.empty() || key == nullptr)
+        return false;
+
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    const int needed = jsmn_parse(&parser, paramsJson.c_str(), paramsJson.size(), nullptr, 0);
+    if (needed <= 0)
+        return false;
+
+    std::vector<jsmntok_t> tokens((size_t)needed);
+    jsmn_init(&parser);
+    const int count = jsmn_parse(&parser, paramsJson.c_str(), paramsJson.size(), tokens.data(), (unsigned)tokens.size());
+    if (count <= 0 || tokens[0].type != JSMN_OBJECT)
+        return false;
+
+    int i = 1;
+    while (i < count)
+    {
+        if (tokens[i].type != JSMN_STRING || i + 1 >= count)
+            return false;
+        const jsmntok_t& keyTok = tokens[i];
+        const jsmntok_t& valTok = tokens[i + 1];
+        if (TokenEquals(paramsJson, keyTok, key))
+        {
+            if (valTok.type != JSMN_ARRAY)
+                return false;
+            int child = i + 2;
+            for (int n = 0; n < valTok.size; ++n)
+            {
+                if (child >= count || tokens[child].type != JSMN_ARRAY || tokens[child].size != 3)
+                    return false;
+                int component = child + 1;
+                for (int c = 0; c < 3; ++c)
+                {
+                    if (component >= count || tokens[component].type != JSMN_PRIMITIVE)
+                        return false;
+                    const std::string tok = TokenString(paramsJson, tokens[component]);
+                    char* end = nullptr;
+                    const float v = std::strtof(tok.c_str(), &end);
+                    if (end == tok.c_str() || *end != '\0')
+                        return false;
+                    out.push_back(v);
+                    component = SkipToken(tokens, component);
+                }
+                child = SkipToken(tokens, child);
+            }
+            return true;
+        }
+        i = SkipToken(tokens, i + 1);
+    }
+    return false;
+}
 }

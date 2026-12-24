@@ -88,6 +88,16 @@ static_assert(sizeof(BakedGIReceiverParams) <= sizeof(DDGIParams), "receiver par
 static_assert(sizeof(BakedGIReceiverRecord)                    == 80, "receiver record: size changed");
 static_assert(sizeof(BakedGIReceiverWeightRow)                 == 128, "receiver weight row: size changed");
 static_assert(sizeof(BakedGIReceiverWeightsRecord)             == 1120, "receiver weights record: size changed");
+static_assert(sizeof(BakedGIProbeGeometryParams)               == 60, "probe-geometry params: size changed");
+static_assert(sizeof(BakedGIProbeGeometryParams) <= sizeof(DDGIParams), "probe-geometry params exceed root slot 12");
+static_assert(sizeof(BakedGIProbeGeometryRay)                  == 32, "probe-geometry ray: size changed");
+static_assert(sizeof(BakedGIProbeGeometryRecord)               == 144, "probe-geometry record: size changed");
+static_assert(sizeof(BakedGIProbeDirectionalParams)            == 48, "probe-directional params: size changed");
+static_assert(sizeof(BakedGIProbeDirectionalParams) <= sizeof(DDGIParams), "probe-directional params exceed root slot 12");
+static_assert(sizeof(BakedGIProbeDirectionalRecord)            == 432, "probe-directional record: size changed");
+static_assert(sizeof(BakedGIProbeOffsetEvalParams)             == 80, "probe-offset eval params: size changed");
+static_assert(sizeof(BakedGIProbeOffsetEvalParams) <= sizeof(DDGIParams), "probe-offset eval params exceed root slot 12");
+static_assert(sizeof(BakedGIProbeOffsetEvalRecord)             == 144, "probe-offset eval record: size changed");
 
 static_assert(offsetof(FrameConstants, bakedGIUseFilled)       == 1168, "bakedGIUseFilled offset moved");
 // The two ray-debug source fields are appended after the last 4-byte scalar,
@@ -577,6 +587,57 @@ void BakedGI::CreatePipelines(ID3D12Device* device, ID3D12RootSignature* rootSig
         {
             computeDesc.CS = { cs.data(), cs.size() };
             device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&m_ReceiverWeightsPSO));
+        }
+    }
+
+    // --- MCP probe-geometry readback (compute, on demand, classification replay) ---
+    {
+        std::cout << "[BakedGI] compiling probe-geometry readback shader..." << std::endl;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+        computeDesc.pRootSignature = rootSignature;
+        auto cs = GraphicsHelper::CompileShader("Shaders/BakedGI_ProbeGeometry.hlsl",
+                                                "ProbeGeometryCS", "cs_6_6");
+        std::cout << "[BakedGI] probe-geometry readback shader: " << (cs.empty() ? "FAILED" : "ok") << std::endl;
+        if (!cs.empty())
+        {
+            computeDesc.CS = { cs.data(), cs.size() };
+            const HRESULT geomHr = device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&m_ProbeGeometryPSO));
+            if (FAILED(geomHr))
+                std::cerr << "[BakedGI] probe-geometry CreateComputePipelineState failed" << std::endl;
+        }
+    }
+
+    // --- MCP directional irradiance readback (compute, on demand, SH9 at N) ---
+    {
+        std::cout << "[BakedGI] compiling probe-directional readback shader..." << std::endl;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+        computeDesc.pRootSignature = rootSignature;
+        auto cs = GraphicsHelper::CompileShader("Shaders/BakedGI_ProbeDirectional.hlsl",
+                                                "ProbeDirectionalCS", "cs_6_6");
+        std::cout << "[BakedGI] probe-directional readback shader: " << (cs.empty() ? "FAILED" : "ok") << std::endl;
+        if (!cs.empty())
+        {
+            computeDesc.CS = { cs.data(), cs.size() };
+            const HRESULT dirHr = device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&m_ProbeDirectionalPSO));
+            if (FAILED(dirHr))
+                std::cerr << "[BakedGI] probe-directional CreateComputePipelineState failed" << std::endl;
+        }
+    }
+
+    // --- MCP probe-offset evaluation (compute, on demand, hypothetical positions) ---
+    {
+        std::cout << "[BakedGI] compiling probe-offset eval shader..." << std::endl;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC computeDesc = {};
+        computeDesc.pRootSignature = rootSignature;
+        auto cs = GraphicsHelper::CompileShader("Shaders/BakedGI_ProbeOffsetEval.hlsl",
+                                                "ProbeOffsetEvalCS", "cs_6_6");
+        std::cout << "[BakedGI] probe-offset eval shader: " << (cs.empty() ? "FAILED" : "ok") << std::endl;
+        if (!cs.empty())
+        {
+            computeDesc.CS = { cs.data(), cs.size() };
+            const HRESULT evalHr = device->CreateComputePipelineState(&computeDesc, IID_PPV_ARGS(&m_ProbeOffsetEvalPSO));
+            if (FAILED(evalHr))
+                std::cerr << "[BakedGI] probe-offset eval CreateComputePipelineState failed" << std::endl;
         }
     }
 
@@ -2935,6 +2996,182 @@ bool BakedGI::ReadProbeIrradianceReadback(uint32_t count, std::vector<ProbeIrrad
     return true;
 }
 
+namespace
+{
+    bool EnsureProbeDirectionalBuffers(ID3D12Device* device, GPUBuffer& indices, GPUBuffer& upload,
+                                       GPUBuffer& output, Microsoft::WRL::ComPtr<ID3D12Resource>& readback)
+    {
+        if (!device)
+            return false;
+        if (indices.resource && upload.resource && output.resource && readback)
+            return true;
+
+        if (!CreateStructuredBuffer(indices, sizeof(uint32_t), BakedGI::kMaxProbeDirectionalReads,
+                                    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
+                                    "SB_BakedGIProbeDirectionalIdx") ||
+            !CreateBuffer(upload, (UINT64)BakedGI::kMaxProbeDirectionalReads * sizeof(uint32_t),
+                          D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false, false,
+                          "UB_BakedGIProbeDirectionalIdx") ||
+            !CreateStructuredBuffer(output, sizeof(BakedGIProbeDirectionalRecord),
+                                    BakedGI::kMaxProbeDirectionalReads,
+                                    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    "SB_BakedGIProbeDirectionalOut"))
+        {
+            std::cerr << "[BakedGI] Failed to create the probe-directional buffers" << std::endl;
+            return false;
+        }
+
+        D3D12_HEAP_PROPERTIES heapProps = {};
+        heapProps.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(
+            (UINT64)BakedGI::kMaxProbeDirectionalReads * sizeof(BakedGIProbeDirectionalRecord));
+        if (FAILED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                   IID_PPV_ARGS(&readback))))
+        {
+            std::cerr << "[BakedGI] Failed to create the probe-directional readback buffer" << std::endl;
+            return false;
+        }
+        GraphicsHelper::SetObjectName(readback.Get(), "RB_BakedGIProbeDirectional");
+        return true;
+    }
+}
+
+bool BakedGI::RecordProbeDirectionalReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
+                                             ID3D12RootSignature* rootSignature,
+                                             D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                             const uint32_t* probeIndices, uint32_t count,
+                                             const float worldNormal[3],
+                                             uint32_t skyMatrixSRVIndex)
+{
+    if (!device || !cmdList || !rootSignature || !m_ProbeDirectionalPSO || !m_Valid)
+        return false;
+    if (!probeIndices || count == 0u || count > kMaxProbeDirectionalReads || !worldNormal)
+        return false;
+    if (!m_LitProbesSky.resource || !m_LitProbesSun.resource || !m_Meta.resource)
+        return false;
+    if (m_LitProbesSky.srvIndex < 0 || m_LitProbesSun.srvIndex < 0 || m_Meta.srvIndex < 0)
+        return false;
+
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        if (probeIndices[i] >= m_ProbeCount)
+            return false;
+    }
+
+    if (!EnsureProbeDirectionalBuffers(device, m_ProbeDirectionalIndices, m_ProbeDirectionalIndexUpload,
+                                       m_ProbeDirectionalOut, m_ProbeDirectionalReadback))
+        return false;
+    if (!m_ProbeDirectionalIndexUpload.cpuPtr || m_ProbeDirectionalIndices.srvIndex < 0 ||
+        m_ProbeDirectionalOut.uavIndex < 0)
+        return false;
+
+    const UINT64 indexBytes = (UINT64)count * sizeof(uint32_t);
+    memcpy(m_ProbeDirectionalIndexUpload.cpuPtr, probeIndices, (size_t)indexBytes);
+    m_ProbeDirectionalIndices.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
+    cmdList->CopyBufferRegion(m_ProbeDirectionalIndices.resource.Get(), 0,
+                              m_ProbeDirectionalIndexUpload.resource.Get(), 0, indexBytes);
+    m_ProbeDirectionalIndices.Transition(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    const D3D12_RESOURCE_STATES shaderRead =
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    m_LitProbesSky.Transition(cmdList, shaderRead);
+    m_LitProbesSun.Transition(cmdList, shaderRead);
+    m_Meta.Transition(cmdList, shaderRead);
+    if (m_SkyVisBinsValid && m_SkyVisBins.resource)
+        m_SkyVisBins.Transition(cmdList, shaderRead);
+    m_ProbeDirectionalOut.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    const bool hasSkyAmbient = m_SkyVisBinsValid &&
+        skyMatrixSRVIndex != 0xFFFFFFFFu &&
+        GetSkyVisBinsSRVIndex() != kSkyVisBinsNoSRV;
+
+    BakedGIProbeDirectionalParams p = {};
+    p.probeCount = count;
+    p.indexSRVIdx = (uint32_t)m_ProbeDirectionalIndices.srvIndex;
+    p.outUAVIdx = (uint32_t)m_ProbeDirectionalOut.uavIndex;
+    p.litSkySRVIdx = (uint32_t)m_LitProbesSky.srvIndex;
+    p.litSunSRVIdx = (uint32_t)m_LitProbesSun.srvIndex;
+    p.metaSRVIdx = (uint32_t)m_Meta.srvIndex;
+    p.visBinsSRVIdx = hasSkyAmbient ? GetSkyVisBinsSRVIndex() : kSkyVisBinsNoSRV;
+    p.ambientMatrixSRVIdx = hasSkyAmbient ? skyMatrixSRVIndex : 0xFFFFFFFFu;
+    p.nX = worldNormal[0];
+    p.nY = worldNormal[1];
+    p.nZ = worldNormal[2];
+
+    cmdList->SetComputeRootSignature(rootSignature);
+    cmdList->SetDescriptorHeaps(1, GraphicsHelper::GetSRVHeapAddress());
+    cmdList->SetComputeRootConstantBufferView(0, frameCBAddress);
+    cmdList->SetComputeRoot32BitConstants(12, sizeof(BakedGIProbeDirectionalParams) / 4, &p, 0);
+    cmdList->SetPipelineState(m_ProbeDirectionalPSO.Get());
+    cmdList->Dispatch((count + 63u) / 64u, 1, 1);
+
+    D3D12_RESOURCE_BARRIER uav = CD3DX12_RESOURCE_BARRIER::UAV(m_ProbeDirectionalOut.resource.Get());
+    cmdList->ResourceBarrier(1, &uav);
+
+    m_ProbeDirectionalOut.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cmdList->CopyBufferRegion(m_ProbeDirectionalReadback.Get(), 0,
+                              m_ProbeDirectionalOut.resource.Get(), 0,
+                              (UINT64)count * sizeof(BakedGIProbeDirectionalRecord));
+    m_ProbeDirectionalOut.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    m_LitProbesSky.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_LitProbesSun.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_Meta.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    return true;
+}
+
+bool BakedGI::ReadProbeDirectionalReadback(uint32_t count, std::vector<ProbeDirectionalSample>& out) const
+{
+    out.clear();
+    if (!m_ProbeDirectionalReadback || count == 0u || count > kMaxProbeDirectionalReads)
+        return false;
+
+    BakedGIProbeDirectionalRecord* recs = nullptr;
+    if (FAILED(m_ProbeDirectionalReadback->Map(0, nullptr, reinterpret_cast<void**>(&recs))))
+        return false;
+
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const BakedGIProbeDirectionalRecord& rec = recs[i];
+        ProbeDirectionalSample sample;
+        sample.index = rec.index;
+        sample.valid = rec.valid != 0u;
+        sample.skyBounce[0] = rec.skyBounce.x;
+        sample.skyBounce[1] = rec.skyBounce.y;
+        sample.skyBounce[2] = rec.skyBounce.z;
+        sample.skyBounceLum = rec.skyBounceLum;
+        sample.sunBounce[0] = rec.sunBounce.x;
+        sample.sunBounce[1] = rec.sunBounce.y;
+        sample.sunBounce[2] = rec.sunBounce.z;
+        sample.sunBounceLum = rec.sunBounceLum;
+        sample.skyAmbient[0] = rec.skyAmbient.x;
+        sample.skyAmbient[1] = rec.skyAmbient.y;
+        sample.skyAmbient[2] = rec.skyAmbient.z;
+        sample.skyAmbientLum = rec.skyAmbientLum;
+        sample.total[0] = rec.total.x;
+        sample.total[1] = rec.total.y;
+        sample.total[2] = rec.total.z;
+        sample.totalLum = rec.totalLum;
+        sample.totalClamped[0] = rec.totalClamped.x;
+        sample.totalClamped[1] = rec.totalClamped.y;
+        sample.totalClamped[2] = rec.totalClamped.z;
+        sample.totalClampedLum = rec.totalClampedLum;
+        sample.skyVisOpenMean = rec.skyVisOpenMean;
+        for (uint32_t b = 0; b < 16u; ++b)
+        {
+            sample.skyVis[b] = rec.skyVis[b];
+            sample.skyAmbientBin[b][0] = rec.skyAmbientBin[b].x;
+            sample.skyAmbientBin[b][1] = rec.skyAmbientBin[b].y;
+            sample.skyAmbientBin[b][2] = rec.skyAmbientBin[b].z;
+        }
+        out.push_back(sample);
+    }
+    m_ProbeDirectionalReadback->Unmap(0, nullptr);
+    return true;
+}
+
 bool BakedGI::RecordReceiverReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
                                      ID3D12RootSignature* rootSignature,
                                      D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
@@ -3406,4 +3643,445 @@ void BakedGI::RecordUpdate(ID3D12GraphicsCommandList* cmdList, ID3D12RootSignatu
         CD3DX12_RESOURCE_BARRIER::UAV(m_LitProbesSun.resource.Get()),
     };
     cmdList->ResourceBarrier(3, barriers);
+}
+
+namespace
+{
+    bool EnsureProbeGeometryBuffers(ID3D12Device* device, GPUBuffer& indices, GPUBuffer& upload,
+                                    GPUBuffer& output, GPUBuffer& rayOutput,
+                                    Microsoft::WRL::ComPtr<ID3D12Resource>& readback,
+                                    Microsoft::WRL::ComPtr<ID3D12Resource>& rayReadback)
+    {
+        if (!device)
+            return false;
+        if (indices.resource && upload.resource && output.resource && rayOutput.resource &&
+            readback && rayReadback)
+            return true;
+
+        const uint32_t rayCount = BakedGI::kMaxProbeGeometryRayReads * BakedGI::kClassifyRayInstances;
+        if (!CreateStructuredBuffer(indices, sizeof(uint32_t), BakedGI::kMaxProbeGeometryReads,
+                                    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
+                                    "SB_BakedGIProbeGeometryIdx") ||
+            !CreateBuffer(upload, (UINT64)BakedGI::kMaxProbeGeometryReads * sizeof(uint32_t),
+                          D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false, false,
+                          "UB_BakedGIProbeGeometryIdx") ||
+            !CreateStructuredBuffer(output, sizeof(BakedGIProbeGeometryRecord),
+                                    BakedGI::kMaxProbeGeometryReads,
+                                    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    "SB_BakedGIProbeGeometryOut") ||
+            !CreateStructuredBuffer(rayOutput, sizeof(BakedGIProbeGeometryRay), rayCount,
+                                    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    "SB_BakedGIProbeGeometryRays"))
+        {
+            std::cerr << "[BakedGI] Failed to create the probe-geometry buffers" << std::endl;
+            return false;
+        }
+
+        D3D12_HEAP_PROPERTIES heapProps = {};
+        heapProps.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(
+            (UINT64)BakedGI::kMaxProbeGeometryReads * sizeof(BakedGIProbeGeometryRecord));
+        if (FAILED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                   IID_PPV_ARGS(&readback))))
+        {
+            std::cerr << "[BakedGI] Failed to create the probe-geometry readback buffer" << std::endl;
+            return false;
+        }
+        GraphicsHelper::SetObjectName(readback.Get(), "RB_BakedGIProbeGeometry");
+
+        D3D12_RESOURCE_DESC rayDesc = CD3DX12_RESOURCE_DESC::Buffer(
+            (UINT64)rayCount * sizeof(BakedGIProbeGeometryRay));
+        if (FAILED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &rayDesc,
+                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                   IID_PPV_ARGS(&rayReadback))))
+        {
+            std::cerr << "[BakedGI] Failed to create the probe-geometry ray readback buffer" << std::endl;
+            return false;
+        }
+        GraphicsHelper::SetObjectName(rayReadback.Get(), "RB_BakedGIProbeGeometryRays");
+        return true;
+    }
+}
+
+bool BakedGI::RecordProbeGeometryReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
+                                          ID3D12RootSignature* rootSignature,
+                                          D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                          D3D12_GPU_VIRTUAL_ADDRESS tlasAddress,
+                                          D3D12_GPU_VIRTUAL_ADDRESS materialsAddress,
+                                          D3D12_GPU_VIRTUAL_ADDRESS drawNodesAddress,
+                                          D3D12_GPU_VIRTUAL_ADDRESS indicesAddress,
+                                          D3D12_GPU_VIRTUAL_ADDRESS verticesAddress,
+                                          const uint32_t* probeIndices, uint32_t count,
+                                          bool includeRays)
+{
+    if (!device || !cmdList || !rootSignature || !m_ProbeGeometryPSO || !m_Valid)
+        return false;
+    if (!probeIndices || count == 0u || count > kMaxProbeGeometryReads)
+        return false;
+    if (includeRays && count > kMaxProbeGeometryRayReads)
+        return false;
+    if (!m_Meta.resource || m_Meta.srvIndex < 0)
+        return false;
+    if (tlasAddress == 0 || materialsAddress == 0 || drawNodesAddress == 0 ||
+        indicesAddress == 0 || verticesAddress == 0)
+        return false;
+
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        if (probeIndices[i] >= m_ProbeCount)
+            return false;
+    }
+
+    if (!EnsureProbeGeometryBuffers(device, m_ProbeGeometryIndices, m_ProbeGeometryIndexUpload,
+                                    m_ProbeGeometryOut, m_ProbeGeometryRayOut,
+                                    m_ProbeGeometryReadback, m_ProbeGeometryRayReadback))
+        return false;
+    if (!m_ProbeGeometryIndexUpload.cpuPtr || m_ProbeGeometryIndices.srvIndex < 0 ||
+        m_ProbeGeometryOut.uavIndex < 0 || m_ProbeGeometryRayOut.uavIndex < 0)
+        return false;
+
+    RecordProbeOffsetUpload(cmdList);
+
+    const UINT64 indexBytes = (UINT64)count * sizeof(uint32_t);
+    memcpy(m_ProbeGeometryIndexUpload.cpuPtr, probeIndices, (size_t)indexBytes);
+    m_ProbeGeometryIndices.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
+    cmdList->CopyBufferRegion(m_ProbeGeometryIndices.resource.Get(), 0,
+                              m_ProbeGeometryIndexUpload.resource.Get(), 0, indexBytes);
+    m_ProbeGeometryIndices.Transition(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    const D3D12_RESOURCE_STATES shaderRead =
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    m_Meta.Transition(cmdList, shaderRead);
+    if (m_ProbeOffsets.resource)
+        m_ProbeOffsets.Transition(cmdList, shaderRead);
+    m_ProbeGeometryOut.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (includeRays)
+        m_ProbeGeometryRayOut.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    BakedGIProbeGeometryParams p = {};
+    p.probeCount = count;
+    p.indexSRVIdx = (uint32_t)m_ProbeGeometryIndices.srvIndex;
+    p.outUAVIdx = (uint32_t)m_ProbeGeometryOut.uavIndex;
+    p.rayOutUAVIdx = (uint32_t)m_ProbeGeometryRayOut.uavIndex;
+    p.metaSRVIdx = (uint32_t)m_Meta.srvIndex;
+    p.probeOffsetSRVIdx = GetProbeOffsetSRVIndex();
+    p.includeRays = includeRays ? 1u : 0u;
+    p.gridMinX = m_GridMin.x;
+    p.gridMinY = m_GridMin.y;
+    p.gridMinZ = m_GridMin.z;
+    p.spacing = m_Spacing;
+    p.dimX = m_DimX;
+    p.dimY = m_DimY;
+    p.dimZ = m_DimZ;
+
+    cmdList->SetComputeRootSignature(rootSignature);
+    cmdList->SetDescriptorHeaps(1, GraphicsHelper::GetSRVHeapAddress());
+    cmdList->SetComputeRootConstantBufferView(0, frameCBAddress);
+    cmdList->SetComputeRootShaderResourceView(1, materialsAddress);
+    cmdList->SetComputeRootShaderResourceView(2, drawNodesAddress);
+    cmdList->SetComputeRootShaderResourceView(3, tlasAddress);
+    cmdList->SetComputeRootShaderResourceView(4, indicesAddress);
+    cmdList->SetComputeRootShaderResourceView(5, verticesAddress);
+    cmdList->SetComputeRoot32BitConstants(12, sizeof(BakedGIProbeGeometryParams) / 4, &p, 0);
+    cmdList->SetPipelineState(m_ProbeGeometryPSO.Get());
+    cmdList->Dispatch((count + 63u) / 64u, 1, 1);
+
+    D3D12_RESOURCE_BARRIER uav = CD3DX12_RESOURCE_BARRIER::UAV(m_ProbeGeometryOut.resource.Get());
+    cmdList->ResourceBarrier(1, &uav);
+    if (includeRays)
+    {
+        D3D12_RESOURCE_BARRIER rayUav = CD3DX12_RESOURCE_BARRIER::UAV(m_ProbeGeometryRayOut.resource.Get());
+        cmdList->ResourceBarrier(1, &rayUav);
+    }
+
+    m_ProbeGeometryOut.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cmdList->CopyBufferRegion(m_ProbeGeometryReadback.Get(), 0, m_ProbeGeometryOut.resource.Get(), 0,
+                              (UINT64)count * sizeof(BakedGIProbeGeometryRecord));
+    m_ProbeGeometryOut.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    if (includeRays)
+    {
+        m_ProbeGeometryRayOut.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmdList->CopyBufferRegion(m_ProbeGeometryRayReadback.Get(), 0,
+                                  m_ProbeGeometryRayOut.resource.Get(), 0,
+                                  (UINT64)count * BakedGI::kClassifyRayInstances *
+                                      sizeof(BakedGIProbeGeometryRay));
+        m_ProbeGeometryRayOut.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+
+    m_Meta.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    return true;
+}
+
+bool BakedGI::ReadProbeGeometryReadback(uint32_t count, bool includeRays,
+                                        std::vector<ProbeGeometrySample>& out) const
+{
+    out.clear();
+    if (!m_ProbeGeometryReadback || count == 0u || count > kMaxProbeGeometryReads)
+        return false;
+    if (includeRays && (!m_ProbeGeometryRayReadback || count > kMaxProbeGeometryRayReads))
+        return false;
+
+    BakedGIProbeGeometryRecord* recs = nullptr;
+    if (FAILED(m_ProbeGeometryReadback->Map(0, nullptr, reinterpret_cast<void**>(&recs))))
+        return false;
+
+    BakedGIProbeGeometryRay* rays = nullptr;
+    if (includeRays &&
+        FAILED(m_ProbeGeometryRayReadback->Map(0, nullptr, reinterpret_cast<void**>(&rays))))
+    {
+        m_ProbeGeometryReadback->Unmap(0, nullptr);
+        return false;
+    }
+
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const BakedGIProbeGeometryRecord& rec = recs[i];
+        ProbeGeometrySample sample;
+        sample.index = rec.index;
+        sample.cell[0] = rec.cellX;
+        sample.cell[1] = rec.cellY;
+        sample.cell[2] = rec.cellZ;
+        sample.latticePosition[0] = rec.latticePos.x;
+        sample.latticePosition[1] = rec.latticePos.y;
+        sample.latticePosition[2] = rec.latticePos.z;
+        sample.offset[0] = rec.offset.x;
+        sample.offset[1] = rec.offset.y;
+        sample.offset[2] = rec.offset.z;
+        sample.offsetLength = rec.offsetLength;
+        sample.worldPosition[0] = rec.worldPos.x;
+        sample.worldPosition[1] = rec.worldPos.y;
+        sample.worldPosition[2] = rec.worldPos.z;
+        sample.storedMeta = rec.storedMeta;
+        sample.storedValid = rec.storedValid != 0u;
+        sample.storedDeadBackface = rec.storedDeadBackface != 0u;
+        sample.backfaceCount = rec.backfaceCount;
+        sample.frontfaceCount = rec.frontfaceCount;
+        sample.missCount = rec.missCount;
+        sample.replayValid = rec.replayValid != 0u;
+        sample.validityMatch = rec.validityMatch != 0u;
+        sample.clearance[0] = rec.clearancePosX;
+        sample.clearance[1] = rec.clearanceNegX;
+        sample.clearance[2] = rec.clearancePosY;
+        sample.clearance[3] = rec.clearanceNegY;
+        sample.clearance[4] = rec.clearancePosZ;
+        sample.clearance[5] = rec.clearanceNegZ;
+        sample.clearanceOpenMask = rec.clearanceOpenMask;
+        sample.minClearance = rec.minClearance;
+        sample.minClearanceOpen = rec.minClearanceOpen != 0u;
+        if (includeRays && rays)
+        {
+            for (uint32_t r = 0; r < kClassifyRayInstances; ++r)
+            {
+                const BakedGIProbeGeometryRay& src = rays[i * kClassifyRayInstances + r];
+                sample.rays[r].dir[0] = src.dir.x;
+                sample.rays[r].dir[1] = src.dir.y;
+                sample.rays[r].dir[2] = src.dir.z;
+                sample.rays[r].hitT = src.hitT;
+                sample.rays[r].status = src.status;
+                sample.rays[r].instance = src.instance;
+                sample.rays[r].primitive = src.primitive;
+            }
+        }
+        out.push_back(sample);
+    }
+
+    if (includeRays)
+        m_ProbeGeometryRayReadback->Unmap(0, nullptr);
+    m_ProbeGeometryReadback->Unmap(0, nullptr);
+    return true;
+}
+
+namespace
+{
+    bool EnsureProbeOffsetEvalBuffers(ID3D12Device* device, GPUBuffer& offsets, GPUBuffer& upload,
+                                      GPUBuffer& output, Microsoft::WRL::ComPtr<ID3D12Resource>& readback)
+    {
+        if (!device)
+            return false;
+        if (offsets.resource && upload.resource && output.resource && readback)
+            return true;
+
+        const uint32_t evalCap = BakedGI::kMaxProbeOffsetCandidates + 1u;
+        if (!CreateStructuredBuffer(offsets, sizeof(float) * 4, evalCap,
+                                    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
+                                    "SB_BakedGIProbeOffsetEval") ||
+            !CreateBuffer(upload, (UINT64)evalCap * sizeof(float) * 4,
+                          D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false, false,
+                          "UB_BakedGIProbeOffsetEval") ||
+            !CreateStructuredBuffer(output, sizeof(BakedGIProbeOffsetEvalRecord), evalCap,
+                                    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    "SB_BakedGIProbeOffsetEvalOut"))
+        {
+            std::cerr << "[BakedGI] Failed to create the probe-offset eval buffers" << std::endl;
+            return false;
+        }
+
+        D3D12_HEAP_PROPERTIES heapProps = {};
+        heapProps.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(
+            (UINT64)evalCap * sizeof(BakedGIProbeOffsetEvalRecord));
+        if (FAILED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                   IID_PPV_ARGS(&readback))))
+        {
+            std::cerr << "[BakedGI] Failed to create the probe-offset eval readback buffer" << std::endl;
+            return false;
+        }
+        GraphicsHelper::SetObjectName(readback.Get(), "RB_BakedGIProbeOffsetEval");
+        return true;
+    }
+}
+
+bool BakedGI::RecordProbeOffsetEvalReadback(ID3D12Device* device, ID3D12GraphicsCommandList* cmdList,
+                                            ID3D12RootSignature* rootSignature,
+                                            D3D12_GPU_VIRTUAL_ADDRESS frameCBAddress,
+                                            D3D12_GPU_VIRTUAL_ADDRESS tlasAddress,
+                                            D3D12_GPU_VIRTUAL_ADDRESS materialsAddress,
+                                            D3D12_GPU_VIRTUAL_ADDRESS drawNodesAddress,
+                                            D3D12_GPU_VIRTUAL_ADDRESS indicesAddress,
+                                            D3D12_GPU_VIRTUAL_ADDRESS verticesAddress,
+                                            uint32_t probeIndex,
+                                            const float* offsets, uint32_t evalCount,
+                                            const float* receiverPosition,
+                                            const float* receiverNormal)
+{
+    if (!device || !cmdList || !rootSignature || !m_ProbeOffsetEvalPSO || !m_Valid)
+        return false;
+    if (!offsets || evalCount == 0u || evalCount > (kMaxProbeOffsetCandidates + 1u))
+        return false;
+    if (probeIndex >= m_ProbeCount)
+        return false;
+    if (tlasAddress == 0 || materialsAddress == 0 || drawNodesAddress == 0 ||
+        indicesAddress == 0 || verticesAddress == 0)
+        return false;
+
+    if (!EnsureProbeOffsetEvalBuffers(device, m_ProbeOffsetEvalOffsets, m_ProbeOffsetEvalUpload,
+                                      m_ProbeOffsetEvalOut, m_ProbeOffsetEvalReadback))
+        return false;
+    if (!m_ProbeOffsetEvalUpload.cpuPtr || m_ProbeOffsetEvalOffsets.srvIndex < 0 ||
+        m_ProbeOffsetEvalOut.uavIndex < 0)
+        return false;
+
+    DirectX::XMFLOAT4 packed[kMaxProbeOffsetCandidates + 1u] = {};
+    for (uint32_t i = 0; i < evalCount; ++i)
+    {
+        packed[i].x = offsets[i * 3u + 0u];
+        packed[i].y = offsets[i * 3u + 1u];
+        packed[i].z = offsets[i * 3u + 2u];
+        packed[i].w = 0.0f;
+    }
+    const UINT64 offsetBytes = (UINT64)evalCount * sizeof(DirectX::XMFLOAT4);
+    memcpy(m_ProbeOffsetEvalUpload.cpuPtr, packed, (size_t)offsetBytes);
+    m_ProbeOffsetEvalOffsets.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_DEST);
+    cmdList->CopyBufferRegion(m_ProbeOffsetEvalOffsets.resource.Get(), 0,
+                              m_ProbeOffsetEvalUpload.resource.Get(), 0, offsetBytes);
+    m_ProbeOffsetEvalOffsets.Transition(cmdList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    m_ProbeOffsetEvalOut.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    NearbyProbe identity;
+    if (!DescribeProbe(probeIndex, identity))
+        return false;
+
+    BakedGIProbeOffsetEvalParams p = {};
+    p.evalCount = evalCount;
+    p.offsetSRVIdx = (uint32_t)m_ProbeOffsetEvalOffsets.srvIndex;
+    p.outUAVIdx = (uint32_t)m_ProbeOffsetEvalOut.uavIndex;
+    p.skySampleCount = kProbeOffsetSkySamples;
+    p.latticeX = m_GridMin.x + (float)identity.cellX * m_Spacing;
+    p.latticeY = m_GridMin.y + (float)identity.cellY * m_Spacing;
+    p.latticeZ = m_GridMin.z + (float)identity.cellZ * m_Spacing;
+    p.spacing = m_Spacing;
+    p.currentX = identity.world.x;
+    p.currentY = identity.world.y;
+    p.currentZ = identity.world.z;
+    if (receiverPosition && receiverNormal)
+    {
+        p.hasReceiver = 1u;
+        p.recX = receiverPosition[0];
+        p.recY = receiverPosition[1];
+        p.recZ = receiverPosition[2];
+        p.nX = receiverNormal[0];
+        p.nY = receiverNormal[1];
+        p.nZ = receiverNormal[2];
+    }
+
+    cmdList->SetComputeRootSignature(rootSignature);
+    cmdList->SetDescriptorHeaps(1, GraphicsHelper::GetSRVHeapAddress());
+    cmdList->SetComputeRootConstantBufferView(0, frameCBAddress);
+    cmdList->SetComputeRootShaderResourceView(1, materialsAddress);
+    cmdList->SetComputeRootShaderResourceView(2, drawNodesAddress);
+    cmdList->SetComputeRootShaderResourceView(3, tlasAddress);
+    cmdList->SetComputeRootShaderResourceView(4, indicesAddress);
+    cmdList->SetComputeRootShaderResourceView(5, verticesAddress);
+    cmdList->SetComputeRoot32BitConstants(12, sizeof(BakedGIProbeOffsetEvalParams) / 4, &p, 0);
+    cmdList->SetPipelineState(m_ProbeOffsetEvalPSO.Get());
+    cmdList->Dispatch((evalCount + 63u) / 64u, 1, 1);
+
+    D3D12_RESOURCE_BARRIER uav = CD3DX12_RESOURCE_BARRIER::UAV(m_ProbeOffsetEvalOut.resource.Get());
+    cmdList->ResourceBarrier(1, &uav);
+
+    m_ProbeOffsetEvalOut.Transition(cmdList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cmdList->CopyBufferRegion(m_ProbeOffsetEvalReadback.Get(), 0, m_ProbeOffsetEvalOut.resource.Get(), 0,
+                              (UINT64)evalCount * sizeof(BakedGIProbeOffsetEvalRecord));
+    m_ProbeOffsetEvalOut.Transition(cmdList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    return true;
+}
+
+bool BakedGI::ReadProbeOffsetEvalReadback(uint32_t evalCount, std::vector<ProbeOffsetEvalSample>& out) const
+{
+    out.clear();
+    if (!m_ProbeOffsetEvalReadback || evalCount == 0u ||
+        evalCount > (kMaxProbeOffsetCandidates + 1u))
+        return false;
+
+    BakedGIProbeOffsetEvalRecord* recs = nullptr;
+    if (FAILED(m_ProbeOffsetEvalReadback->Map(0, nullptr, reinterpret_cast<void**>(&recs))))
+        return false;
+
+    out.reserve(evalCount);
+    for (uint32_t i = 0; i < evalCount; ++i)
+    {
+        const BakedGIProbeOffsetEvalRecord& rec = recs[i];
+        ProbeOffsetEvalSample sample;
+        sample.offset[0] = rec.offset.x;
+        sample.offset[1] = rec.offset.y;
+        sample.offset[2] = rec.offset.z;
+        sample.offsetLength = rec.offsetLength;
+        sample.worldPosition[0] = rec.worldPos.x;
+        sample.worldPosition[1] = rec.worldPos.y;
+        sample.worldPosition[2] = rec.worldPos.z;
+        sample.distanceMoved = rec.distanceMoved;
+        sample.replayValid = rec.replayValid != 0u;
+        sample.backfaceCount = rec.backfaceCount;
+        sample.frontfaceCount = rec.frontfaceCount;
+        sample.missCount = rec.missCount;
+        sample.clearance[0] = rec.clearancePosX;
+        sample.clearance[1] = rec.clearanceNegX;
+        sample.clearance[2] = rec.clearancePosY;
+        sample.clearance[3] = rec.clearanceNegY;
+        sample.clearance[4] = rec.clearancePosZ;
+        sample.clearance[5] = rec.clearanceNegZ;
+        sample.clearanceOpenMask = rec.clearanceOpenMask;
+        sample.minClearance = rec.minClearance;
+        sample.minClearanceOpen = rec.minClearanceOpen != 0u;
+        sample.segmentHit = rec.segmentHit != 0u;
+        sample.segmentHitT = rec.segmentHitT;
+        sample.segmentHitBackface = rec.segmentHitBackface != 0u;
+        sample.segmentHitNormal[0] = rec.segmentHitNormal.x;
+        sample.segmentHitNormal[1] = rec.segmentHitNormal.y;
+        sample.segmentHitNormal[2] = rec.segmentHitNormal.z;
+        sample.skySampleCount = rec.skySampleCount;
+        sample.skyOpenCount = rec.skyOpenCount;
+        sample.skyOpenFraction = rec.skyOpenFraction;
+        sample.hasReceiver = rec.hasReceiver != 0u;
+        sample.receiverDistance = rec.receiverDistance;
+        sample.receiverFacing = rec.receiverFacing;
+        sample.receiverVisible = rec.receiverVisible != 0u;
+        out.push_back(sample);
+    }
+    m_ProbeOffsetEvalReadback->Unmap(0, nullptr);
+    return true;
 }

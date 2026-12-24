@@ -1394,6 +1394,165 @@ struct BakedGIReceiverWeightsRecord {
     BakedGIReceiverWeightRow rows[8];
 };
 
+// MCP probe-geometry readback — root constants b2 (param 12).
+// One thread per requested probe. Classification replays the visibility bake.
+// rayOutUAVIdx always names the ray output UAV. The shader writes rays only
+// when includeRays is 1.
+struct BakedGIProbeGeometryParams {
+    uint  probeCount;
+    uint  indexSRVIdx;
+    uint  outUAVIdx;
+    uint  rayOutUAVIdx;
+    uint  metaSRVIdx;
+    uint  probeOffsetSRVIdx;
+    uint  includeRays;
+    float gridMinX;
+    float gridMinY;
+    float gridMinZ;
+    float spacing;
+    uint  dimX;
+    uint  dimY;
+    uint  dimZ;
+    uint  pad0;
+};
+
+// 32 B. status: 0 miss, 1 frontface, 2 backface. hitT is -1 on a miss.
+struct BakedGIProbeGeometryRay {
+    float3 dir;
+    float  hitT;
+    uint   status;
+    uint   instance;
+    uint   primitive;
+    uint   pad0;
+};
+
+// 144 B, 16-byte aligned. Clearance distances are 0 when that axis is open;
+// clearanceOpenMask bit i is set for an open axis. Axis order: +X -X +Y -Y +Z -Z.
+struct BakedGIProbeGeometryRecord {
+    uint   index;
+    uint   cellX;
+    uint   cellY;
+    uint   cellZ;
+    float3 latticePos;
+    float  pad0;
+    float3 offset;
+    float  offsetLength;
+    float3 worldPos;
+    float  pad1;
+    uint   storedMeta;
+    uint   storedValid;
+    uint   storedDeadBackface;
+    uint   backfaceCount;
+    uint   frontfaceCount;
+    uint   missCount;
+    uint   replayValid;
+    uint   validityMatch;
+    float  clearancePosX;
+    float  clearanceNegX;
+    float  clearancePosY;
+    float  clearanceNegY;
+    float  clearancePosZ;
+    float  clearanceNegZ;
+    uint   clearanceOpenMask;
+    float  minClearance;
+    uint   minClearanceOpen;
+    uint   pad2;
+    uint   pad3;
+    uint   pad4;
+};
+
+// MCP probe-offset evaluation — root constants b2 (param 12).
+// One thread per evaluated position. Slot 0 is the live baseline; later slots
+// are hypothetical lattice offsets. No bake, no offset write, no meta write.
+struct BakedGIProbeOffsetEvalParams {
+    uint  evalCount;
+    uint  offsetSRVIdx;
+    uint  outUAVIdx;
+    uint  skySampleCount;
+    float latticeX, latticeY, latticeZ;
+    float spacing;
+    float currentX, currentY, currentZ;
+    uint  hasReceiver;
+    float recX, recY, recZ;
+    float nX;
+    float nY, nZ;
+    uint  pad0;
+    uint  pad1;
+};
+
+// 144 B, 16-byte aligned. Clearance distances are 0 when that axis is open.
+struct BakedGIProbeOffsetEvalRecord {
+    float3 offset;
+    float  offsetLength;
+    float3 worldPos;
+    float  distanceMoved;
+    uint   replayValid;
+    uint   backfaceCount;
+    uint   frontfaceCount;
+    uint   missCount;
+    float  clearancePosX;
+    float  clearanceNegX;
+    float  clearancePosY;
+    float  clearanceNegY;
+    float  clearancePosZ;
+    float  clearanceNegZ;
+    uint   clearanceOpenMask;
+    float  minClearance;
+    uint   minClearanceOpen;
+    uint   segmentHit;
+    float  segmentHitT;
+    uint   segmentHitBackface;
+    float3 segmentHitNormal;
+    float  pad0;
+    uint   skySampleCount;
+    uint   skyOpenCount;
+    float  skyOpenFraction;
+    uint   hasReceiver;
+    float  receiverDistance;
+    float  receiverFacing;
+    uint   receiverVisible;
+    uint   pad1;
+};
+
+// MCP directional irradiance readback — root constants b2 (param 12).
+// One thread per requested probe. Evaluates the probe SH9 at the given normal.
+struct BakedGIProbeDirectionalParams {
+    uint  probeCount;
+    uint  indexSRVIdx;
+    uint  outUAVIdx;
+    uint  litSkySRVIdx;
+    uint  litSunSRVIdx;
+    uint  metaSRVIdx;
+    uint  visBinsSRVIdx;         // 16 open fractions, or 0xFFFFFFFF
+    uint  ambientMatrixSRVIdx;   // sky ambient matrix, or 0xFFFFFFFF
+    float nX, nY, nZ;
+    uint  pad0;
+};
+
+// 432 B, 16-byte aligned. skyAmbientBin.w is unused.
+struct BakedGIProbeDirectionalRecord {
+    uint   index;
+    uint   valid;
+    uint   pad0;
+    uint   pad1;
+    float3 skyBounce;
+    float  skyBounceLum;
+    float3 sunBounce;
+    float  sunBounceLum;
+    float3 skyAmbient;
+    float  skyAmbientLum;
+    float3 total;
+    float  totalLum;
+    float3 totalClamped;
+    float  totalClampedLum;
+    float  skyVisOpenMean;
+    float  pad2;
+    float  pad3;
+    float  pad4;
+    float  skyVis[16];
+    float4 skyAmbientBin[16];
+};
+
 // One compact lighting record. 96 B, 16-byte aligned, matching the HLSL
 // structured-buffer layout. CPU fills identity fields separately.
 struct BakedGIProbeIrradianceRecord {

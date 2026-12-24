@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <sstream>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -14,6 +15,96 @@ namespace
     constexpr float kRadToDeg = 57.29577951308232f;
     constexpr uint32_t kDefaultNearbyCount = 32u;
     constexpr uint32_t kMaxNearbyCount = 256u;
+    constexpr uint32_t kSkyVisBinCount = 16u;
+
+    void SkyVisBinDirection(uint32_t i, float out[3])
+    {
+        const float y = ((float)i + 0.5f) / (float)kSkyVisBinCount;
+        const float phi = (float)i * 2.39996323f;
+        const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
+        const float x = r * std::cos(phi);
+        const float z = r * std::sin(phi);
+        const float len = std::sqrt(x * x + y * y + z * z);
+        const float inv = (len > 1e-8f) ? (1.0f / len) : 0.0f;
+        out[0] = x * inv;
+        out[1] = y * inv;
+        out[2] = z * inv;
+    }
+
+    bool NormalizeNormal(float n[3])
+    {
+        const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (!std::isfinite(len) || len < 1e-6f)
+            return false;
+        n[0] /= len;
+        n[1] /= len;
+        n[2] /= len;
+        return true;
+    }
+
+    void AppendOffsetEvalSample(std::ostringstream& out, const BakedGI::ProbeOffsetEvalSample& s,
+                                bool includeReceiver)
+    {
+        const char* axisName[6] = { "pos_x", "neg_x", "pos_y", "neg_y", "pos_z", "neg_z" };
+        char row[1536];
+        std::snprintf(row, sizeof(row),
+                      "{\"offset\":%s,\"world_position\":%s,\"offset_length_m\":%.6f,"
+                      "\"distance_moved_m\":%.6f,\"replay_valid\":%s,"
+                      "\"backface_count\":%u,\"frontface_count\":%u,\"miss_count\":%u,"
+                      "\"min_clearance_m\":%.6f,\"min_clearance_open\":%s,\"clearance\":{",
+                      EngineJson::FloatArray3(s.offset[0], s.offset[1], s.offset[2]).c_str(),
+                      EngineJson::FloatArray3(s.worldPosition[0], s.worldPosition[1],
+                                              s.worldPosition[2]).c_str(),
+                      s.offsetLength, s.distanceMoved,
+                      s.replayValid ? "true" : "false",
+                      s.backfaceCount, s.frontfaceCount, s.missCount,
+                      s.minClearance,
+                      s.minClearanceOpen ? "true" : "false");
+        out << row;
+        for (uint32_t a = 0; a < 6u; ++a)
+        {
+            if (a != 0)
+                out << ",";
+            const bool open = (s.clearanceOpenMask & (1u << a)) != 0u;
+            char axis[128];
+            if (open)
+                std::snprintf(axis, sizeof(axis), "\"%s\":{\"open\":true}", axisName[a]);
+            else
+                std::snprintf(axis, sizeof(axis),
+                              "\"%s\":{\"open\":false,\"distance_m\":%.6f}",
+                              axisName[a], s.clearance[a]);
+            out << axis;
+        }
+        out << "},\"segment_hit\":" << (s.segmentHit ? "true" : "false");
+        if (s.segmentHit)
+        {
+            char hit[256];
+            std::snprintf(hit, sizeof(hit),
+                          ",\"segment_hit_t\":%.6f,\"segment_hit_backface\":%s,"
+                          "\"segment_hit_normal\":%s",
+                          s.segmentHitT,
+                          s.segmentHitBackface ? "true" : "false",
+                          EngineJson::FloatArray3(s.segmentHitNormal[0], s.segmentHitNormal[1],
+                                                  s.segmentHitNormal[2]).c_str());
+            out << hit;
+        }
+        char sky[192];
+        std::snprintf(sky, sizeof(sky),
+                      ",\"sky_sample_count\":%u,\"sky_open_count\":%u,\"sky_open_fraction\":%.6f",
+                      s.skySampleCount, s.skyOpenCount, s.skyOpenFraction);
+        out << sky;
+        if (includeReceiver)
+        {
+            char rec[192];
+            std::snprintf(rec, sizeof(rec),
+                          ",\"receiver_distance_m\":%.6f,\"receiver_facing\":%.6f,"
+                          "\"receiver_visible\":%s",
+                          s.receiverDistance, s.receiverFacing,
+                          s.receiverVisible ? "true" : "false");
+            out << rec;
+        }
+        out << "}";
+    }
 
     EngineResponse Fail(const EngineJson::Request& request, const char* code, const char* message)
     {
@@ -257,6 +348,207 @@ EngineResponse HandleEngineCommand(Application& app, const EngineJson::Request& 
         return Ok(request, out.str());
     }
 
+    if (request.cmd == "get_gi_probe_directional_irradiance")
+    {
+        Renderer& renderer = app.GetRenderer();
+        BakedGI& gi = renderer.GetBakedGI();
+        if (!gi.IsValid())
+            return Fail(request, "NOT_FOUND", "GI probe grid is not baked");
+
+        float normal[3] = {};
+        const char* normalSource = "pick";
+        if (EngineJson::HasParam(request.paramsJson, "normal"))
+        {
+            std::vector<float> rawNormal;
+            if (!EngineJson::FindFloatArrayParam(request.paramsJson, "normal", rawNormal) ||
+                rawNormal.size() != 3)
+                return Fail(request, "INVALID_PARAMS", "normal must be an array of 3 numbers");
+            for (int i = 0; i < 3; ++i)
+            {
+                if (!std::isfinite(rawNormal[(size_t)i]))
+                    return Fail(request, "INVALID_PARAMS", "normal must contain finite numbers");
+                normal[i] = rawNormal[(size_t)i];
+            }
+            normalSource = "param";
+        }
+        else if (renderer.HasPickedSurface())
+        {
+            const PickedSurface& pick = renderer.GetPickedSurface();
+            normal[0] = pick.worldNormal[0];
+            normal[1] = pick.worldNormal[1];
+            normal[2] = pick.worldNormal[2];
+        }
+        else
+        {
+            return Fail(request, "INVALID_PARAMS",
+                        "normal is required when no surface is picked; Shift+left-click a surface or pass normal");
+        }
+        if (!NormalizeNormal(normal))
+            return Fail(request, "INVALID_PARAMS", "normal must be a non-zero finite vector");
+
+        bool includeSkyBins = true;
+        if (EngineJson::HasParam(request.paramsJson, "include_sky_bins") &&
+            !EngineJson::FindBoolParam(request.paramsJson, "include_sky_bins", includeSkyBins))
+            return Fail(request, "INVALID_PARAMS", "include_sky_bins must be a boolean");
+
+        std::vector<BakedGI::NearbyProbe> identity;
+        bool usedNamed = false;
+        float radius = app.GetBakedGIActiveRadius();
+        uint32_t maxCount = kDefaultNearbyCount;
+        bool useFrustum = false;
+
+        if (EngineJson::HasParam(request.paramsJson, "probe_indices"))
+        {
+            usedNamed = true;
+            std::vector<int64_t> raw;
+            if (!EngineJson::FindIntArrayParam(request.paramsJson, "probe_indices", raw))
+                return Fail(request, "INVALID_PARAMS", "probe_indices must be an array of integers");
+            if (raw.empty() || raw.size() > kMaxNearbyCount)
+                return Fail(request, "INVALID_PARAMS", "probe_indices must contain 1 to 256 entries");
+
+            std::unordered_set<uint32_t> seen;
+            identity.reserve(raw.size());
+            for (int64_t value : raw)
+            {
+                if (value < 0 || value >= (int64_t)gi.GetProbeCount())
+                    return Fail(request, "INVALID_PARAMS", "probe_indices contains an out-of-range index");
+                const uint32_t index = (uint32_t)value;
+                if (!seen.insert(index).second)
+                    return Fail(request, "INVALID_PARAMS", "probe_indices contains a duplicate index");
+                BakedGI::NearbyProbe row;
+                if (!gi.DescribeProbe(index, row))
+                    return Fail(request, "INVALID_PARAMS", "probe_indices contains an out-of-range index");
+                identity.push_back(row);
+            }
+        }
+        else
+        {
+            double number = 0.0;
+            if (EngineJson::FindNumberParam(request.paramsJson, "radius_m", number))
+            {
+                if (!std::isfinite(number) || number <= 0.0)
+                    return Fail(request, "INVALID_PARAMS", "radius_m must be a finite number greater than 0");
+                radius = (float)number;
+            }
+            if (EngineJson::FindNumberParam(request.paramsJson, "max_count", number))
+            {
+                if (!std::isfinite(number) || number < 1.0 || number > (double)kMaxNearbyCount)
+                    return Fail(request, "INVALID_PARAMS", "max_count must be an integer from 1 to 256");
+                maxCount = (uint32_t)number;
+            }
+            if (EngineJson::HasParam(request.paramsJson, "use_frustum") &&
+                !EngineJson::FindBoolParam(request.paramsJson, "use_frustum", useFrustum))
+                return Fail(request, "INVALID_PARAMS", "use_frustum must be a boolean");
+
+            const BakedGI::ProbeRegionQuery query = app.MakeCameraProbeRegionQuery(radius, useFrustum);
+            gi.QueryProbesNearPoint(query, maxCount, identity);
+        }
+
+        std::vector<uint32_t> indices;
+        indices.reserve(identity.size());
+        for (const BakedGI::NearbyProbe& row : identity)
+            indices.push_back(row.index);
+
+        std::vector<BakedGI::ProbeDirectionalSample> samples;
+        if (!indices.empty() &&
+            !renderer.ReadBakedGIProbeDirectionalIrradiance(indices.data(), (uint32_t)indices.size(),
+                                                            normal, samples))
+            return Fail(request, "ENGINE_ERROR", "GI probe directional irradiance readback failed");
+        if (samples.size() != identity.size())
+            return Fail(request, "ENGINE_ERROR", "GI probe directional irradiance readback size mismatch");
+
+        const bool hasSkyAmbient = gi.HasSkyVisBins() &&
+            renderer.GetSkyMatrixSRVIndex() != Sky::kMatrixNoSRV;
+
+        std::ostringstream out;
+        out << "{\"count\":" << identity.size()
+            << ",\"has_sky_ambient\":" << (hasSkyAmbient ? "true" : "false")
+            << ",\"normal\":" << EngineJson::FloatArray3(normal[0], normal[1], normal[2])
+            << ",\"normal_source\":\"" << normalSource << "\""
+            << ",\"include_sky_bins\":" << (includeSkyBins ? "true" : "false");
+        if (!usedNamed)
+        {
+            out << ",\"radius_m\":" << radius
+                << ",\"max_count\":" << maxCount
+                << ",\"use_frustum\":" << (useFrustum ? "true" : "false");
+        }
+        out << ",\"probes\":[";
+        for (size_t i = 0; i < identity.size(); ++i)
+        {
+            const BakedGI::NearbyProbe& p = identity[i];
+            const BakedGI::ProbeDirectionalSample& s = samples[i];
+            if (i != 0)
+                out << ",";
+            char row[1536];
+            std::snprintf(row, sizeof(row),
+                          "{\"index\":%u,\"offset\":%s,\"world_position\":%s,"
+                          "\"cell\":[%u,%u,%u],\"valid\":%s,"
+                          "\"sky_bounce\":%s,\"sky_bounce_lum\":%.6f,"
+                          "\"sun_bounce\":%s,\"sun_bounce_lum\":%.6f,"
+                          "\"sky_ambient\":%s,\"sky_ambient_lum\":%.6f,"
+                          "\"total\":%s,\"total_lum\":%.6f,"
+                          "\"total_clamped\":%s,\"total_clamped_lum\":%.6f,"
+                          "\"sky_vis_open_mean\":%.6f}",
+                          p.index,
+                          EngineJson::FloatArray3(p.offset.x, p.offset.y, p.offset.z).c_str(),
+                          EngineJson::FloatArray3(p.world.x, p.world.y, p.world.z).c_str(),
+                          p.cellX, p.cellY, p.cellZ,
+                          p.valid ? "true" : "false",
+                          EngineJson::FloatArray3(s.skyBounce[0], s.skyBounce[1], s.skyBounce[2]).c_str(),
+                          s.skyBounceLum,
+                          EngineJson::FloatArray3(s.sunBounce[0], s.sunBounce[1], s.sunBounce[2]).c_str(),
+                          s.sunBounceLum,
+                          EngineJson::FloatArray3(s.skyAmbient[0], s.skyAmbient[1], s.skyAmbient[2]).c_str(),
+                          s.skyAmbientLum,
+                          EngineJson::FloatArray3(s.total[0], s.total[1], s.total[2]).c_str(),
+                          s.totalLum,
+                          EngineJson::FloatArray3(s.totalClamped[0], s.totalClamped[1], s.totalClamped[2]).c_str(),
+                          s.totalClampedLum,
+                          s.skyVisOpenMean);
+            // The closing brace is rewritten when sky bins are attached.
+            std::string probeJson = row;
+            if (includeSkyBins && hasSkyAmbient && !probeJson.empty() && probeJson.back() == '}')
+            {
+                probeJson.pop_back();
+                std::ostringstream bins;
+                bins << ",\"sky_vis_bins\":[";
+                for (uint32_t b = 0; b < kSkyVisBinCount; ++b)
+                {
+                    if (b != 0)
+                        bins << ",";
+                    bins << s.skyVis[b];
+                }
+                bins << "],\"sky_ambient_bins\":[";
+                for (uint32_t b = 0; b < kSkyVisBinCount; ++b)
+                {
+                    float dir[3] = {};
+                    SkyVisBinDirection(b, dir);
+                    const float lum = 0.2126f * s.skyAmbientBin[b][0] +
+                                      0.7152f * s.skyAmbientBin[b][1] +
+                                      0.0722f * s.skyAmbientBin[b][2];
+                    if (b != 0)
+                        bins << ",";
+                    char binRow[384];
+                    std::snprintf(binRow, sizeof(binRow),
+                                  "{\"bin\":%u,\"direction\":%s,\"sky_vis\":%.6f,"
+                                  "\"irradiance\":%s,\"irradiance_lum\":%.6f}",
+                                  b,
+                                  EngineJson::FloatArray3(dir[0], dir[1], dir[2]).c_str(),
+                                  s.skyVis[b],
+                                  EngineJson::FloatArray3(s.skyAmbientBin[b][0], s.skyAmbientBin[b][1],
+                                                          s.skyAmbientBin[b][2]).c_str(),
+                                  lum);
+                    bins << binRow;
+                }
+                bins << "]}";
+                probeJson += bins.str();
+            }
+            out << probeJson;
+        }
+        out << "]}";
+        return Ok(request, out.str());
+    }
+
     if (request.cmd == "get_gi_receiver")
     {
         Renderer& renderer = app.GetRenderer();
@@ -410,6 +702,278 @@ EngineResponse HandleEngineCommand(Application& app, const EngineJson::Request& 
                                                   row.signedIrradiance[2]).c_str(),
                           reason);
             out << buf;
+        }
+        out << "]}";
+        return Ok(request, out.str());
+    }
+
+    if (request.cmd == "get_gi_probe_geometry")
+    {
+        Renderer& renderer = app.GetRenderer();
+        BakedGI& gi = renderer.GetBakedGI();
+        if (!gi.IsValid())
+            return Fail(request, "NOT_FOUND", "GI probe grid is not baked");
+
+        std::vector<BakedGI::NearbyProbe> identity;
+        bool usedNamed = false;
+        float radius = app.GetBakedGIActiveRadius();
+        uint32_t maxCount = kDefaultNearbyCount;
+        bool useFrustum = false;
+        bool includeRays = false;
+
+        if (EngineJson::HasParam(request.paramsJson, "include_rays") &&
+            !EngineJson::FindBoolParam(request.paramsJson, "include_rays", includeRays))
+            return Fail(request, "INVALID_PARAMS", "include_rays must be a boolean");
+
+        if (EngineJson::HasParam(request.paramsJson, "probe_indices"))
+        {
+            usedNamed = true;
+            std::vector<int64_t> raw;
+            if (!EngineJson::FindIntArrayParam(request.paramsJson, "probe_indices", raw))
+                return Fail(request, "INVALID_PARAMS", "probe_indices must be an array of integers");
+            if (raw.empty() || raw.size() > kMaxNearbyCount)
+                return Fail(request, "INVALID_PARAMS", "probe_indices must contain 1 to 256 entries");
+
+            std::unordered_set<uint32_t> seen;
+            identity.reserve(raw.size());
+            for (int64_t value : raw)
+            {
+                if (value < 0 || value >= (int64_t)gi.GetProbeCount())
+                    return Fail(request, "INVALID_PARAMS", "probe_indices contains an out-of-range index");
+                const uint32_t index = (uint32_t)value;
+                if (!seen.insert(index).second)
+                    return Fail(request, "INVALID_PARAMS", "probe_indices contains a duplicate index");
+                BakedGI::NearbyProbe row;
+                if (!gi.DescribeProbe(index, row))
+                    return Fail(request, "INVALID_PARAMS", "probe_indices contains an out-of-range index");
+                identity.push_back(row);
+            }
+        }
+        else
+        {
+            double number = 0.0;
+            if (EngineJson::FindNumberParam(request.paramsJson, "radius_m", number))
+            {
+                if (!std::isfinite(number) || number <= 0.0)
+                    return Fail(request, "INVALID_PARAMS", "radius_m must be a finite number greater than 0");
+                radius = (float)number;
+            }
+            if (EngineJson::FindNumberParam(request.paramsJson, "max_count", number))
+            {
+                if (!std::isfinite(number) || number < 1.0 || number > (double)kMaxNearbyCount)
+                    return Fail(request, "INVALID_PARAMS", "max_count must be an integer from 1 to 256");
+                maxCount = (uint32_t)number;
+            }
+            if (EngineJson::HasParam(request.paramsJson, "use_frustum") &&
+                !EngineJson::FindBoolParam(request.paramsJson, "use_frustum", useFrustum))
+                return Fail(request, "INVALID_PARAMS", "use_frustum must be a boolean");
+
+            const BakedGI::ProbeRegionQuery query = app.MakeCameraProbeRegionQuery(radius, useFrustum);
+            gi.QueryProbesNearPoint(query, maxCount, identity);
+        }
+
+        if (includeRays && identity.size() > BakedGI::kMaxProbeGeometryRayReads)
+            return Fail(request, "INVALID_PARAMS", "include_rays requires at most 8 probes");
+
+        std::vector<uint32_t> indices;
+        indices.reserve(identity.size());
+        for (const BakedGI::NearbyProbe& row : identity)
+            indices.push_back(row.index);
+
+        std::vector<BakedGI::ProbeGeometrySample> samples;
+        if (!indices.empty() &&
+            !renderer.ReadBakedGIProbeGeometry(&app.GetModel(), app.GetFrameConstants(),
+                                               indices.data(), (uint32_t)indices.size(),
+                                               includeRays, samples))
+            return Fail(request, "ENGINE_ERROR", "GI probe geometry readback failed");
+        if (samples.size() != identity.size())
+            return Fail(request, "ENGINE_ERROR", "GI probe geometry readback size mismatch");
+
+        const float offsetLimit = BakedGI::kProbeOffsetLimit * gi.GetSpacing();
+        const char* axisName[6] = { "pos_x", "neg_x", "pos_y", "neg_y", "pos_z", "neg_z" };
+        const char* statusName[3] = { "miss", "frontface", "backface" };
+
+        std::ostringstream out;
+        out << "{\"count\":" << identity.size()
+            << ",\"include_rays\":" << (includeRays ? "true" : "false")
+            << ",\"dead_backface_threshold\":" << (BakedGI::kClassifyRayInstances / 4u)
+            << ",\"offset_limit_m\":" << offsetLimit;
+        if (!usedNamed)
+        {
+            out << ",\"radius_m\":" << radius
+                << ",\"max_count\":" << maxCount
+                << ",\"use_frustum\":" << (useFrustum ? "true" : "false");
+        }
+        out << ",\"probes\":[";
+        for (size_t i = 0; i < identity.size(); ++i)
+        {
+            const BakedGI::ProbeGeometrySample& s = samples[i];
+            if (i != 0)
+                out << ",";
+            char row[2048];
+            std::snprintf(row, sizeof(row),
+                          "{\"index\":%u,\"cell\":[%u,%u,%u],"
+                          "\"lattice_position\":%s,\"offset\":%s,\"world_position\":%s,"
+                          "\"offset_length_m\":%.6f,\"offset_limit_m\":%.6f,"
+                          "\"stored_valid\":%s,\"stored_dead_backface\":%s,"
+                          "\"backface_count\":%u,\"frontface_count\":%u,\"miss_count\":%u,"
+                          "\"replay_valid\":%s,\"validity_match\":%s,"
+                          "\"min_clearance_m\":%.6f,\"min_clearance_open\":%s,\"clearance\":{",
+                          s.index, s.cell[0], s.cell[1], s.cell[2],
+                          EngineJson::FloatArray3(s.latticePosition[0], s.latticePosition[1],
+                                                  s.latticePosition[2]).c_str(),
+                          EngineJson::FloatArray3(s.offset[0], s.offset[1], s.offset[2]).c_str(),
+                          EngineJson::FloatArray3(s.worldPosition[0], s.worldPosition[1],
+                                                  s.worldPosition[2]).c_str(),
+                          s.offsetLength, offsetLimit,
+                          s.storedValid ? "true" : "false",
+                          s.storedDeadBackface ? "true" : "false",
+                          s.backfaceCount, s.frontfaceCount, s.missCount,
+                          s.replayValid ? "true" : "false",
+                          s.validityMatch ? "true" : "false",
+                          s.minClearance,
+                          s.minClearanceOpen ? "true" : "false");
+            out << row;
+            for (uint32_t a = 0; a < 6u; ++a)
+            {
+                if (a != 0)
+                    out << ",";
+                const bool open = (s.clearanceOpenMask & (1u << a)) != 0u;
+                char axis[128];
+                if (open)
+                    std::snprintf(axis, sizeof(axis), "\"%s\":{\"open\":true}", axisName[a]);
+                else
+                    std::snprintf(axis, sizeof(axis),
+                                  "\"%s\":{\"open\":false,\"distance_m\":%.6f}",
+                                  axisName[a], s.clearance[a]);
+                out << axis;
+            }
+            out << "}";
+            if (includeRays)
+            {
+                out << ",\"rays\":[";
+                for (uint32_t r = 0; r < BakedGI::kClassifyRayInstances; ++r)
+                {
+                    const BakedGI::ProbeGeometryRay& ray = s.rays[r];
+                    const char* status = (ray.status < 3u) ? statusName[ray.status] : "miss";
+                    if (r != 0)
+                        out << ",";
+                    char rayBuf[384];
+                    if (ray.status == 0u)
+                    {
+                        std::snprintf(rayBuf, sizeof(rayBuf),
+                                      "{\"direction\":%s,\"status\":\"%s\"}",
+                                      EngineJson::FloatArray3(ray.dir[0], ray.dir[1], ray.dir[2]).c_str(),
+                                      status);
+                    }
+                    else
+                    {
+                        std::snprintf(rayBuf, sizeof(rayBuf),
+                                      "{\"direction\":%s,\"status\":\"%s\",\"hit_t\":%.6f,"
+                                      "\"instance\":%u,\"primitive\":%u}",
+                                      EngineJson::FloatArray3(ray.dir[0], ray.dir[1], ray.dir[2]).c_str(),
+                                      status, ray.hitT, ray.instance, ray.primitive);
+                    }
+                    out << rayBuf;
+                }
+                out << "]";
+            }
+            out << "}";
+        }
+        out << "]}";
+        return Ok(request, out.str());
+    }
+
+    if (request.cmd == "evaluate_gi_probe_offsets")
+    {
+        Renderer& renderer = app.GetRenderer();
+        BakedGI& gi = renderer.GetBakedGI();
+        if (!gi.IsValid())
+            return Fail(request, "NOT_FOUND", "GI probe grid is not baked");
+
+        double probeNumber = 0.0;
+        if (!EngineJson::FindNumberParam(request.paramsJson, "probe_index", probeNumber) ||
+            !std::isfinite(probeNumber) || probeNumber < 0.0 ||
+            probeNumber != std::floor(probeNumber) ||
+            probeNumber >= (double)gi.GetProbeCount())
+            return Fail(request, "INVALID_PARAMS", "probe_index must be an integer in range");
+        const uint32_t probeIndex = (uint32_t)probeNumber;
+
+        std::vector<float> rawOffsets;
+        if (!EngineJson::FindFloat3ArrayParam(request.paramsJson, "candidate_offsets", rawOffsets))
+            return Fail(request, "INVALID_PARAMS", "candidate_offsets must be an array of [x, y, z] vectors");
+        if (rawOffsets.empty() || (rawOffsets.size() / 3u) > BakedGI::kMaxProbeOffsetCandidates)
+            return Fail(request, "INVALID_PARAMS", "candidate_offsets must contain 1 to 64 vectors");
+
+        const float offsetLimit = BakedGI::kProbeOffsetLimit * gi.GetSpacing();
+        const uint32_t candidateCount = (uint32_t)(rawOffsets.size() / 3u);
+        for (uint32_t i = 0; i < candidateCount; ++i)
+        {
+            const float x = rawOffsets[i * 3u + 0u];
+            const float y = rawOffsets[i * 3u + 1u];
+            const float z = rawOffsets[i * 3u + 2u];
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+                return Fail(request, "INVALID_PARAMS", "candidate_offsets must contain finite numbers");
+            const float len = std::sqrt(x * x + y * y + z * z);
+            if (len > offsetLimit + 1e-5f)
+                return Fail(request, "INVALID_PARAMS", "candidate_offsets exceed the 0.45 spacing sphere");
+        }
+
+        BakedGI::NearbyProbe identity;
+        if (!gi.DescribeProbe(probeIndex, identity))
+            return Fail(request, "INVALID_PARAMS", "probe_index is out of range");
+
+        std::vector<float> evalOffsets;
+        evalOffsets.reserve((candidateCount + 1u) * 3u);
+        evalOffsets.push_back(identity.offset.x);
+        evalOffsets.push_back(identity.offset.y);
+        evalOffsets.push_back(identity.offset.z);
+        evalOffsets.insert(evalOffsets.end(), rawOffsets.begin(), rawOffsets.end());
+
+        const bool hasReceiver = renderer.HasPickedSurface();
+        const PickedSurface* pick = hasReceiver ? &renderer.GetPickedSurface() : nullptr;
+        std::vector<BakedGI::ProbeOffsetEvalSample> samples;
+        if (!renderer.ReadBakedGIProbeOffsetEval(
+                &app.GetModel(), app.GetFrameConstants(), probeIndex,
+                evalOffsets.data(), candidateCount + 1u,
+                hasReceiver ? pick->worldPosition : nullptr,
+                hasReceiver ? pick->worldNormal : nullptr,
+                samples))
+            return Fail(request, "ENGINE_ERROR", "GI probe offset evaluation failed");
+        if (samples.size() != candidateCount + 1u)
+            return Fail(request, "ENGINE_ERROR", "GI probe offset evaluation size mismatch");
+
+        const float lattice[3] = {
+            identity.world.x - identity.offset.x,
+            identity.world.y - identity.offset.y,
+            identity.world.z - identity.offset.z
+        };
+
+        std::ostringstream out;
+        out << "{\"probe_index\":" << probeIndex
+            << ",\"lattice_position\":"
+            << EngineJson::FloatArray3(lattice[0], lattice[1], lattice[2])
+            << ",\"offset_limit_m\":" << offsetLimit
+            << ",\"dead_backface_threshold\":" << (BakedGI::kClassifyRayInstances / 4u)
+            << ",\"sky_sample_count\":" << BakedGI::kProbeOffsetSkySamples
+            << ",\"has_receiver\":" << (hasReceiver ? "true" : "false");
+        if (hasReceiver)
+        {
+            out << ",\"receiver_world_position\":"
+                << EngineJson::FloatArray3(pick->worldPosition[0], pick->worldPosition[1],
+                                           pick->worldPosition[2])
+                << ",\"receiver_world_normal\":"
+                << EngineJson::FloatArray3(pick->worldNormal[0], pick->worldNormal[1],
+                                           pick->worldNormal[2]);
+        }
+        out << ",\"baseline\":";
+        AppendOffsetEvalSample(out, samples[0], hasReceiver);
+        out << ",\"candidates\":[";
+        for (uint32_t i = 0; i < candidateCount; ++i)
+        {
+            if (i != 0)
+                out << ",";
+            AppendOffsetEvalSample(out, samples[i + 1u], hasReceiver);
         }
         out << "]}";
         return Ok(request, out.str());
